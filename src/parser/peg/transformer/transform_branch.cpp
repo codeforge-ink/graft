@@ -135,4 +135,61 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformShowPgTablesStatement(P
 	return MakeBranchTableFunctionQuery("pg_overlay_tables", std::move(args));
 }
 
+// MergeBranchStrategyClause <- 'WITH' 'STRATEGY' BranchNameRef
+string PEGTransformerFactory::TransformMergeBranchStrategyClause(PEGTransformer &transformer, const string &strategy) {
+	return strategy;
+}
+
+// BranchTableFilterClause <- 'TABLE' BranchNameRef
+string PEGTransformerFactory::TransformBranchTableFilterClause(PEGTransformer &transformer, const string &table_name) {
+	return table_name;
+}
+
+// PushUsingConnClause <- 'USING' StringLiteral
+string PEGTransformerFactory::TransformPushUsingConnClause(PEGTransformer &transformer, const string &conn_str) {
+	return conn_str;
+}
+
+// MergeBranchStatement <- 'MERGE' 'BRANCH' BranchNameRef MergeBranchStrategyClause?
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformMergeBranchStatement(PEGTransformer &transformer,
+                                                                              const string &source_branch,
+                                                                              const optional<string> &strategy) {
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(source_branch));
+	if (strategy) {
+		args.push_back(ConstantExpression::String(*strategy));
+	}
+	return MakeBranchTableFunctionQuery("merge_branch", std::move(args));
+}
+
+// ExportPatchStatement <- 'EXPORT' 'PATCH' 'FROM' BranchNameRef 'TO' BranchNameRef BranchTableFilterClause?
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformExportPatchStatement(PEGTransformer &transformer,
+                                                                              const string &from_ref,
+                                                                              const string &to_ref,
+                                                                              const optional<string> &table_name) {
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(from_ref));
+	args.push_back(ConstantExpression::String(to_ref));
+	if (table_name) {
+		args.push_back(ConstantExpression::String(*table_name));
+	}
+	return MakeBranchTableFunctionQuery("export_patch", std::move(args));
+}
+
+// PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef 'TO' 'PG' PushUsingConnClause? BranchTableFilterClause?
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformPushBranchStatement(PEGTransformer &transformer,
+                                                                             const string &branch_ref,
+                                                                             const optional<string> &conn_str,
+                                                                             const optional<string> &table_name) {
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(branch_ref));
+	if (conn_str || table_name) {
+		args.push_back(conn_str ? ConstantExpression::String(*conn_str) : ConstantExpression::Null());
+	}
+	if (table_name) {
+		args.push_back(ConstantExpression::String(*table_name));
+	}
+	return MakeBranchTableFunctionQuery("push_branch_to_pg", std::move(args));
+}
+
 } // namespace duckdb

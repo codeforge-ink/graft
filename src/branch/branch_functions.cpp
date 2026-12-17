@@ -1,5 +1,6 @@
 #include "duckdb/branch/branch_functions.hpp"
 
+#include "duckdb/branch/branch_diff_merge.hpp"
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/common/types/timestamp.hpp"
@@ -410,6 +411,7 @@ void BranchFunctions::RegisterFunctions(BuiltinFunctions &set) {
 	set.AddFunction(branch_log_set);
 
 	PgOverlayManager::RegisterFunctions(set);
+	BranchDiffMergeManager::RegisterFunctions(set);
 }
 
 } // namespace duckdb

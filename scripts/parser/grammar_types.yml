@@ -120,6 +120,9 @@ SQLStatement:
     - MountPgStatement
     - FreezeTableStatement
     - ShowPgTablesStatement
+    - MergeBranchStatement
+    - ExportPatchStatement
+    - PushBranchStatement
     - VacuumStatement
     - PragmaAssignOrFunction
     - AttachToExternalResource
@@ -1122,6 +1125,9 @@ String:
     - BranchNameRef
     - BranchFromClause
     - MountPgSchemaClause
+    - MergeBranchStrategyClause
+    - BranchTableFilterClause
+    - PushUsingConnClause
     - TrimDirection
     - TrimBoth
     - TrimLeading

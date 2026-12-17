@@ -49,14 +49,18 @@ public:
 	BranchRef CreateBranch(ClientContext &context, const string &new_branch, const string &from_ref = "");
 	BranchRef SwitchBranch(ClientContext &context, const string &target_branch);
 	CommitEntry CommitBranch(ClientContext &context, const string &message, const string &author = "");
+	CommitEntry CommitMerge(ClientContext &context, const string &message, branch_commit_id_t second_parent_id,
+	                        const string &author = "merge");
 	void DropBranch(ClientContext &context, const string &branch_name);
 	BranchRef ResetBranch(ClientContext &context, const string &branch_name, branch_commit_id_t target_commit_id);
 
-	//! Introspection helpers.
+	//! Introspection & DAG helpers.
 	vector<BranchRef> ListBranches() const;
 	vector<CommitEntry> GetCommitLog(const string &branch_name = "") const;
 	bool TryGetCommit(branch_commit_id_t commit_id, CommitEntry &out_commit) const;
 	bool TryResolveRef(const string &ref_name, branch_commit_id_t &out_commit_id) const;
+	branch_commit_id_t FindLCA(branch_commit_id_t commit_a, branch_commit_id_t commit_b) const;
+	shared_ptr<DuckCatalog> GetSnapshotCatalog(branch_commit_id_t commit_id);
 
 	//! Resolves AT (BRANCH => '...') or AT (COMMIT => id) to a cached read-only snapshot DuckCatalog.
 	shared_ptr<DuckCatalog> ResolveAtClauseCatalog(const BoundAtClause &at_clause);
@@ -86,6 +90,7 @@ private:
 	//! Pending commit metadata passed through CreateCheckpoint -> OnCheckpointWriteHeader.
 	string pending_commit_message;
 	string pending_commit_author;
+	vector<branch_commit_id_t> pending_extra_parents;
 	bool has_pending_commit_meta = false;
 
 	//! Cached read-only snapshot catalogs keyed by commit_id for AT (BRANCH/COMMIT => ...) queries.

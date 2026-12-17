@@ -110,8 +110,10 @@ SinkResultType PhysicalPgOverlayDelete::Sink(ExecutionContext &context, DataChun
 		if (!PgOverlayDmlRegistry::Get().TryGetRow(rid, dml_row)) {
 			throw InternalException("PG overlay DELETE failed to resolve synthetic row_id %lld", rid);
 		}
+		string base_json =
+		    dml_row.came_from_pg ? PgOverlayHelpers::SerializeRowJson(gstate.cfg.pg_columns, dml_row.row_values) : "";
 		PgOverlayHelpers::AppendDeltaRecord(context.client, table, gstate.next_seq++, dml_row.pk_key, "DELETE",
-		                                    dml_row.base_row_hash, "");
+		                                    dml_row.base_row_hash, "", base_json);
 		gstate.affected_count++;
 	}
 	return SinkResultType::NEED_MORE_INPUT;
@@ -191,16 +193,19 @@ SinkResultType PhysicalPgOverlayUpdate::Sink(ExecutionContext &context, DataChun
 		string new_pk_key = PgOverlayHelpers::ComputePkKey(gstate.cfg.pk_columns, new_vals);
 		string new_json = PgOverlayHelpers::SerializeRowJson(gstate.col_names, new_vals);
 
+		string base_json =
+		    dml_row.came_from_pg ? PgOverlayHelpers::SerializeRowJson(gstate.cfg.pg_columns, dml_row.row_values) : "";
+
 		// If the primary key itself changed, mask the old PK and insert under the new PK.
 		if (new_pk_key != dml_row.pk_key) {
 			PgOverlayHelpers::AppendDeltaRecord(context.client, table, gstate.next_seq++, dml_row.pk_key, "DELETE",
-			                                    dml_row.base_row_hash, "");
+			                                    dml_row.base_row_hash, "", base_json);
 			PgOverlayHelpers::AppendDeltaRecord(context.client, table, gstate.next_seq++, new_pk_key, "INSERT", "",
-			                                    new_json);
+			                                    new_json, "");
 		} else {
 			string op = (dml_row.came_from_pg || !dml_row.base_row_hash.empty()) ? "UPDATE" : "INSERT";
 			PgOverlayHelpers::AppendDeltaRecord(context.client, table, gstate.next_seq++, new_pk_key, op,
-			                                    dml_row.base_row_hash, new_json);
+			                                    dml_row.base_row_hash, new_json, base_json);
 		}
 		gstate.affected_count++;
 	}

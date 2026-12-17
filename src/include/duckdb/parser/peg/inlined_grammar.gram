@@ -406,6 +406,7 @@ BareLabelKeyword <- 'abort' /
 'partitioned' /
 'passing' /
 'password' /
+'patch' /
 'percent' /
 'persistent' /
 'pg' /
@@ -423,6 +424,7 @@ BareLabelKeyword <- 'abort' /
 'procedure' /
 'program' /
 'publication' /
+'push' /
 'quote' /
 'range' /
 'read' /
@@ -488,6 +490,7 @@ BareLabelKeyword <- 'abort' /
 'stdout' /
 'storage' /
 'stored' /
+'strategy' /
 'strict' /
 'strip' /
 'struct' /
@@ -957,6 +960,7 @@ UnreservedKeyword <- 'ABORT' /
 'PARTITIONED' /
 'PASSING' /
 'PASSWORD' /
+'PATCH' /
 'PERCENT' /
 'PERSISTENT' /
 'PG' /
@@ -973,6 +977,7 @@ UnreservedKeyword <- 'ABORT' /
 'PROCEDURE' /
 'PROGRAM' /
 'PUBLICATION' /
+'PUSH' /
 'QUARTER' /
 'QUARTERS' /
 'QUOTE' /
@@ -1041,6 +1046,7 @@ UnreservedKeyword <- 'ABORT' /
 'STDOUT' /
 'STORAGE' /
 'STORED' /
+'STRATEGY' /
 'STRICT' /
 'STRIP' /
 'SUBSCRIPTION' /
@@ -1173,11 +1179,17 @@ BranchStatement <-
 	VacuumBranchesStatement /
 	MountPgStatement /
 	FreezeTableStatement /
-	ShowPgTablesStatement
+	ShowPgTablesStatement /
+	MergeBranchStatement /
+	ExportPatchStatement /
+	PushBranchStatement
 
 BranchNameRef <- Identifier / StringLiteral
 BranchFromClause <- 'FROM' BranchNameRef
 MountPgSchemaClause <- 'SCHEMA' BranchNameRef
+MergeBranchStrategyClause <- 'WITH' 'STRATEGY' BranchNameRef
+BranchTableFilterClause <- 'TABLE' BranchNameRef
+PushUsingConnClause <- 'USING' StringLiteral
 
 CreateBranchStatement <- 'CREATE' 'BRANCH' BranchNameRef BranchFromClause?
 UseBranchStatement <- 'USE' 'BRANCH' BranchNameRef
@@ -1190,6 +1202,9 @@ VacuumBranchesStatement <- 'VACUUM' 'BRANCHES'
 MountPgStatement <- 'MOUNT' 'PG' StringLiteral MountPgSchemaClause?
 FreezeTableStatement <- 'FREEZE' 'TABLE' BranchNameRef
 ShowPgTablesStatement <- 'SHOW' 'PG' 'TABLES'
+MergeBranchStatement <- 'MERGE' 'BRANCH' BranchNameRef MergeBranchStrategyClause?
+ExportPatchStatement <- 'EXPORT' 'PATCH' 'FROM' BranchNameRef 'TO' BranchNameRef BranchTableFilterClause?
+PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef 'TO' 'PG' PushUsingConnClause? BranchTableFilterClause?
 
 CallStatement <- 'CALL' QualifiedTableFunction TableFunctionArguments
 

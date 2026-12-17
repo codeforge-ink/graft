@@ -4,6 +4,7 @@ add_library_unity(
   branch_types.cpp
   branch_manager.cpp
   branch_functions.cpp
+  branch_diff_merge.cpp
   pg_wire/pg_protocol.cpp
   pg_wire/pg_client.cpp
   pg_overlay/pg_overlay.cpp

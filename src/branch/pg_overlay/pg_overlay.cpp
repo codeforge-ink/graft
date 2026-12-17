@@ -240,8 +240,13 @@ PgOverlayDeltaMap PgOverlayHelpers::ReadDeltaMap(Catalog &catalog, optional_ptr<
 	}
 
 	auto &dt = delta_table->GetStorage();
+	idx_t col_count = delta_table->GetTypes().size();
+	bool has_base_json = col_count >= 6;
 	vector<StorageIndex> col_ids = {StorageIndex(0), StorageIndex(1), StorageIndex(2), StorageIndex(3),
 	                                StorageIndex(4)};
+	if (has_base_json) {
+		col_ids.push_back(StorageIndex(5));
+	}
 
 	struct RawDeltaRow {
 		int64_t seq;
@@ -249,6 +254,7 @@ PgOverlayDeltaMap PgOverlayHelpers::ReadDeltaMap(Catalog &catalog, optional_ptr<
 		string op;
 		string base_hash;
 		string row_json;
+		string base_json;
 	};
 	vector<RawDeltaRow> raw_rows;
 
@@ -273,6 +279,9 @@ PgOverlayDeltaMap PgOverlayHelpers::ReadDeltaMap(Catalog &catalog, optional_ptr<
 				rr.op = chunk.GetValue(2, r).IsNull() ? "" : chunk.GetValue(2, r).GetValue<string>();
 				rr.base_hash = chunk.GetValue(3, r).IsNull() ? "" : chunk.GetValue(3, r).GetValue<string>();
 				rr.row_json = chunk.GetValue(4, r).IsNull() ? "" : chunk.GetValue(4, r).GetValue<string>();
+				if (has_base_json) {
+					rr.base_json = chunk.GetValue(5, r).IsNull() ? "" : chunk.GetValue(5, r).GetValue<string>();
+				}
 				raw_rows.push_back(std::move(rr));
 			}
 		}
@@ -307,6 +316,7 @@ PgOverlayDeltaMap PgOverlayHelpers::ReadDeltaMap(Catalog &catalog, optional_ptr<
 			st.pk_key = key;
 			st.last_seq = rr.seq;
 			st.orig_base_hash = rr.base_hash;
+			st.orig_base_json = rr.base_json;
 			if (rr.op == "DELETE") {
 				st.is_deleted = true;
 				st.op = "DELETE";
@@ -322,6 +332,9 @@ PgOverlayDeltaMap PgOverlayHelpers::ReadDeltaMap(Catalog &catalog, optional_ptr<
 			st.last_seq = rr.seq;
 			if (st.orig_base_hash.empty() && !rr.base_hash.empty()) {
 				st.orig_base_hash = rr.base_hash;
+			}
+			if (st.orig_base_json.empty() && !rr.base_json.empty()) {
+				st.orig_base_json = rr.base_json;
 			}
 			if (rr.op == "DELETE") {
 				st.is_deleted = true;
@@ -339,7 +352,7 @@ PgOverlayDeltaMap PgOverlayHelpers::ReadDeltaMap(Catalog &catalog, optional_ptr<
 
 void PgOverlayHelpers::AppendDeltaRecord(ClientContext &context, DuckTableEntry &overlay_table, int64_t seq,
                                          const string &pk_key, const string &op, const string &base_row_hash,
-                                         const string &row_json) {
+                                         const string &row_json, const string &base_row_json) {
 	auto &catalog = overlay_table.ParentCatalog();
 	auto delta_table = LookupDeltaTable(catalog, &context, overlay_table.name.GetIdentifierName());
 	if (!delta_table) {
@@ -354,6 +367,9 @@ void PgOverlayHelpers::AppendDeltaRecord(ClientContext &context, DuckTableEntry 
 	append_chunk.SetValue(2, 0, Value(op));
 	append_chunk.SetValue(3, 0, Value(base_row_hash));
 	append_chunk.SetValue(4, 0, Value(row_json));
+	if (delta_table->GetTypes().size() >= 6) {
+		append_chunk.SetValue(5, 0, Value(base_row_json));
+	}
 	append_chunk.SetCardinality(1);
 
 	LocalAppendState append_state;
@@ -846,6 +862,7 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 		delta_info->columns.AddColumn(ColumnDefinition(Identifier("op"), LogicalType::VARCHAR));
 		delta_info->columns.AddColumn(ColumnDefinition(Identifier("base_row_hash"), LogicalType::VARCHAR));
 		delta_info->columns.AddColumn(ColumnDefinition(Identifier("row_json"), LogicalType::VARCHAR));
+		delta_info->columns.AddColumn(ColumnDefinition(Identifier("base_row_json"), LogicalType::VARCHAR));
 		auto bound_delta = binder->BindCreateTableInfo(std::move(delta_info), *pgbranch_schema);
 		catalog.CreateTable(tx, *bound_delta);
 

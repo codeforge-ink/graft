@@ -207,9 +207,15 @@ void BranchManager::OnCheckpointWriteHeader(QueryContext context, DatabaseHeader
 	if (has_pending_commit_meta) {
 		new_commit.message = pending_commit_message;
 		new_commit.author = pending_commit_author;
+		for (auto extra_parent : pending_extra_parents) {
+			if (extra_parent != INVALID_BRANCH_COMMIT_ID && extra_parent != prev_head) {
+				new_commit.parent_ids.push_back(extra_parent);
+			}
+		}
 		has_pending_commit_meta = false;
 		pending_commit_message.clear();
 		pending_commit_author.clear();
+		pending_extra_parents.clear();
 	} else {
 		new_commit.message = "Auto-checkpoint";
 		new_commit.author = "system";
@@ -247,8 +253,31 @@ void BranchManager::CheckpointCurrentBranchLocked(ClientContext &context, const 
 		has_pending_commit_meta = false;
 		pending_commit_message.clear();
 		pending_commit_author.clear();
+		pending_extra_parents.clear();
 		throw;
 	}
+}
+
+CommitEntry BranchManager::CommitMerge(ClientContext &context, const string &message,
+                                       branch_commit_id_t second_parent_id, const string &author) {
+	InitializeBranching(context);
+	auto &db = storage_manager.GetAttached();
+	EnsureNoActiveTransactionOnDB(context, db, "commit merge");
+
+	string msg = message.empty() ? "Merge branch" : message;
+	string auth = author.empty() ? "merge" : author;
+	{
+		lock_guard<mutex> guard(branch_lock);
+		pending_extra_parents.clear();
+		if (second_parent_id != INVALID_BRANCH_COMMIT_ID) {
+			pending_extra_parents.push_back(second_parent_id);
+		}
+	}
+	CheckpointCurrentBranchLocked(context, msg, auth);
+
+	lock_guard<mutex> guard(branch_lock);
+	auto head_id = superblock.branches[superblock.active_branch].head_commit_id;
+	return superblock.commits.at(head_id);
 }
 
 CommitEntry BranchManager::CommitBranch(ClientContext &context, const string &message, const string &author) {
@@ -478,12 +507,97 @@ bool BranchManager::TryResolveRef(const string &ref_name, branch_commit_id_t &ou
 	if (!branched) {
 		return false;
 	}
+	if (StringUtil::CIEquals(ref_name, "HEAD")) {
+		auto active_it = superblock.branches.find(superblock.active_branch);
+		if (active_it != superblock.branches.end()) {
+			out_commit_id = active_it->second.head_commit_id;
+			return true;
+		}
+		return false;
+	}
 	auto it = superblock.branches.find(ref_name);
 	if (it != superblock.branches.end()) {
 		out_commit_id = it->second.head_commit_id;
 		return true;
 	}
+	uint64_t parsed_id = 0;
+	if (TryCast::Operation<string_t, uint64_t>(string_t(ref_name), parsed_id)) {
+		if (superblock.commits.find(parsed_id) != superblock.commits.end()) {
+			out_commit_id = parsed_id;
+			return true;
+		}
+	}
 	return false;
+}
+
+branch_commit_id_t BranchManager::FindLCA(branch_commit_id_t commit_a, branch_commit_id_t commit_b) const {
+	lock_guard<mutex> guard(branch_lock);
+	if (!branched || commit_a == INVALID_BRANCH_COMMIT_ID || commit_b == INVALID_BRANCH_COMMIT_ID) {
+		return INVALID_BRANCH_COMMIT_ID;
+	}
+	if (commit_a == commit_b) {
+		return commit_a;
+	}
+
+	// BFS from commit_a to compute shortest distance to every ancestor.
+	unordered_map<branch_commit_id_t, idx_t> dist_a;
+	queue<pair<branch_commit_id_t, idx_t>> qa;
+	qa.push({commit_a, 0});
+	dist_a[commit_a] = 0;
+	while (!qa.empty()) {
+		auto cur = qa.front();
+		qa.pop();
+		auto cit = superblock.commits.find(cur.first);
+		if (cit == superblock.commits.end()) {
+			continue;
+		}
+		for (auto pid : cit->second.parent_ids) {
+			if (dist_a.find(pid) == dist_a.end()) {
+				dist_a[pid] = cur.second + 1;
+				qa.push({pid, cur.second + 1});
+			}
+		}
+	}
+
+	// BFS from commit_b and pick the common ancestor minimizing dist_a + dist_b.
+	unordered_map<branch_commit_id_t, idx_t> dist_b;
+	queue<pair<branch_commit_id_t, idx_t>> qb;
+	qb.push({commit_b, 0});
+	dist_b[commit_b] = 0;
+
+	branch_commit_id_t best_lca = INVALID_BRANCH_COMMIT_ID;
+	idx_t best_score = NumericLimits<idx_t>::Maximum();
+	while (!qb.empty()) {
+		auto cur = qb.front();
+		qb.pop();
+		auto ait = dist_a.find(cur.first);
+		if (ait != dist_a.end()) {
+			idx_t score = ait->second + cur.second;
+			if (score < best_score || (score == best_score && cur.first > best_lca)) {
+				best_score = score;
+				best_lca = cur.first;
+			}
+		}
+		auto cit = superblock.commits.find(cur.first);
+		if (cit == superblock.commits.end()) {
+			continue;
+		}
+		for (auto pid : cit->second.parent_ids) {
+			if (dist_b.find(pid) == dist_b.end()) {
+				dist_b[pid] = cur.second + 1;
+				qb.push({pid, cur.second + 1});
+			}
+		}
+	}
+	return best_lca;
+}
+
+shared_ptr<DuckCatalog> BranchManager::GetSnapshotCatalog(branch_commit_id_t commit_id) {
+	lock_guard<mutex> guard(branch_lock);
+	if (!branched) {
+		throw BinderException("Database is not initialized for branching");
+	}
+	return GetOrLoadSnapshotCatalogLocked(commit_id);
 }
 
 shared_ptr<DuckCatalog> BranchManager::GetOrLoadSnapshotCatalogLocked(branch_commit_id_t commit_id) {
@@ -603,8 +717,7 @@ void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unor
 					live_blocks.insert(segment.block_id);
 				}
 				if (StringUtil::Contains(segment.segment_info, "Overflow String Block Ids: ")) {
-					auto overflow_blocks =
-					    StringUtil::Replace(segment.segment_info, "Overflow String Block Ids: ", "");
+					auto overflow_blocks = StringUtil::Replace(segment.segment_info, "Overflow String Block Ids: ", "");
 					auto splits = StringUtil::Split(overflow_blocks, ", ");
 					for (auto &split : splits) {
 						if (!split.empty()) {

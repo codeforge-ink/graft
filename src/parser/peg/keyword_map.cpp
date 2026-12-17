@@ -298,6 +298,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("partitioned");
 	unreserved_keyword_map.insert("passing");
 	unreserved_keyword_map.insert("password");
+	unreserved_keyword_map.insert("patch");
 	unreserved_keyword_map.insert("percent");
 	unreserved_keyword_map.insert("persistent");
 	unreserved_keyword_map.insert("pg");
@@ -314,6 +315,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("procedure");
 	unreserved_keyword_map.insert("program");
 	unreserved_keyword_map.insert("publication");
+	unreserved_keyword_map.insert("push");
 	unreserved_keyword_map.insert("quarter");
 	unreserved_keyword_map.insert("quarters");
 	unreserved_keyword_map.insert("quote");
@@ -382,6 +384,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("stdout");
 	unreserved_keyword_map.insert("storage");
 	unreserved_keyword_map.insert("stored");
+	unreserved_keyword_map.insert("strategy");
 	unreserved_keyword_map.insert("strict");
 	unreserved_keyword_map.insert("strip");
 	unreserved_keyword_map.insert("subscription");
@@ -780,6 +783,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("partitioned");
 	bare_label_keyword_map.insert("passing");
 	bare_label_keyword_map.insert("password");
+	bare_label_keyword_map.insert("patch");
 	bare_label_keyword_map.insert("percent");
 	bare_label_keyword_map.insert("persistent");
 	bare_label_keyword_map.insert("pg");
@@ -797,6 +801,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("procedure");
 	bare_label_keyword_map.insert("program");
 	bare_label_keyword_map.insert("publication");
+	bare_label_keyword_map.insert("push");
 	bare_label_keyword_map.insert("quote");
 	bare_label_keyword_map.insert("range");
 	bare_label_keyword_map.insert("read");
@@ -862,6 +867,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("stdout");
 	bare_label_keyword_map.insert("storage");
 	bare_label_keyword_map.insert("stored");
+	bare_label_keyword_map.insert("strategy");
 	bare_label_keyword_map.insert("strict");
 	bare_label_keyword_map.insert("strip");
 	bare_label_keyword_map.insert("struct");

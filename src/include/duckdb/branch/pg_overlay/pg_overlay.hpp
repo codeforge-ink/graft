@@ -53,6 +53,7 @@ struct PgOverlayDeltaState {
 	string pk_key;
 	string op;             // "INSERT", "UPDATE", "DELETE"
 	string orig_base_hash; // SHA-256 of original PG row (empty if row originated locally)
+	string orig_base_json; // JSON snapshot of original PG row for DIFF and OCC PATCH
 	string latest_row_json;
 	bool is_deleted = false;
 	int64_t last_seq = 0;
@@ -113,7 +114,7 @@ struct PgOverlayHelpers {
 	//! Appends a delta log record into __pgbranch.__delta_<T> in the caller's active transaction.
 	static void AppendDeltaRecord(ClientContext &context, DuckTableEntry &overlay_table, int64_t seq,
 	                              const string &pk_key, const string &op, const string &base_row_hash,
-	                              const string &row_json);
+	                              const string &row_json, const string &base_row_json = "");
 
 	//! Returns the Scan TableFunction for a live PG Overlay table.
 	static TableFunction GetScanFunction(DuckTableEntry &table, unique_ptr<FunctionData> &bind_data);

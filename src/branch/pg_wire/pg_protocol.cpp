@@ -517,6 +517,42 @@ string PgWireCodec::FormatPgLiteral(const Value &val) {
 	}
 }
 
+string PgWireCodec::DuckTypeToPgSqlType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		return "BOOLEAN";
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+		return "SMALLINT";
+	case LogicalTypeId::INTEGER:
+		return "INTEGER";
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+		return "BIGINT";
+	case LogicalTypeId::FLOAT:
+		return "REAL";
+	case LogicalTypeId::DOUBLE:
+		return "DOUBLE PRECISION";
+	case LogicalTypeId::DECIMAL:
+		return StringUtil::Format("NUMERIC(%u,%u)", DecimalType::GetWidth(type), DecimalType::GetScale(type));
+	case LogicalTypeId::DATE:
+		return "DATE";
+	case LogicalTypeId::TIME:
+		return "TIME";
+	case LogicalTypeId::TIMESTAMP:
+		return "TIMESTAMP";
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return "TIMESTAMPTZ";
+	case LogicalTypeId::UUID:
+		return "UUID";
+	case LogicalTypeId::BLOB:
+		return "BYTEA";
+	default:
+		return "TEXT";
+	}
+}
+
 string PgWireCodec::QuotePgIdent(const string &ident) {
 	return "\"" + StringUtil::Replace(ident, "\"", "\"\"") + "\"";
 }

@@ -105,6 +105,7 @@ struct PgWireCodec {
 
 	static LogicalType PgOidToDuckType(uint32_t oid);
 	static uint32_t DuckTypeToPgOid(const LogicalType &type);
+	static string DuckTypeToPgSqlType(const LogicalType &type);
 	static Value ParsePgTextValue(const string &text, const LogicalType &target_type);
 	static string FormatPgLiteral(const Value &val);
 	static string QuotePgIdent(const string &ident);

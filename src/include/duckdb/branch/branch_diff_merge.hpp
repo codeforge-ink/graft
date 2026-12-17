@@ -1,0 +1,84 @@
+//===----------------------------------------------------------------------===//
+//                         DuckDB / Graft
+//
+// duckdb/branch/branch_diff_merge.hpp
+//
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb/branch/branch_types.hpp"
+#include "duckdb/common/common.hpp"
+#include "duckdb/common/vector.hpp"
+
+namespace duckdb {
+
+class BuiltinFunctions;
+class ClientContext;
+
+struct BranchDiffRow {
+	string table_name;
+	string diff_type; // "ADDED", "MODIFIED", "DELETED"
+	string pk_key;
+	string from_row;
+	string to_row;
+	bool from_is_null = false;
+	bool to_is_null = false;
+};
+
+struct BranchMergeConflict {
+	string table_name;
+	string pk_key;
+	string base_row;
+	string ours_row;
+	string theirs_row;
+	string resolution; // "UNRESOLVED", "OURS", "THEIRS"
+};
+
+struct BranchMergeResult {
+	string source_branch;
+	string target_branch;
+	branch_commit_id_t lca_commit_id = INVALID_BRANCH_COMMIT_ID;
+	branch_commit_id_t merge_commit_id = INVALID_BRANCH_COMMIT_ID;
+	idx_t applied_changes = 0;
+	idx_t conflict_count = 0;
+	string status; // "MERGED", "UP_TO_DATE", "CONFLICT"
+};
+
+struct BranchPatchStatement {
+	idx_t seq = 0;
+	string table_name;
+	string stmt_type; // "TX", "DDL", "INSERT", "UPDATE", "DELETE"
+	string sql;
+};
+
+struct BranchPushTableResult {
+	string table_name;
+	idx_t inserted_rows = 0;
+	idx_t updated_rows = 0;
+	idx_t deleted_rows = 0;
+	idx_t ddl_statements = 0;
+	string status;
+};
+
+struct BranchDiffMergeManager {
+	static vector<BranchDiffRow> DiffBranches(ClientContext &context, const string &from_ref, const string &to_ref,
+	                                          const string &table_filter = "");
+
+	static BranchMergeResult MergeBranch(ClientContext &context, const string &source_branch,
+	                                     const string &strategy = "abort");
+
+	static vector<BranchMergeConflict> GetLastMergeConflicts();
+
+	static vector<BranchPatchStatement> ExportPatch(ClientContext &context, const string &from_ref,
+	                                                const string &to_ref, const string &table_filter = "");
+
+	static vector<BranchPushTableResult> PushBranchToPg(ClientContext &context, const string &branch_ref,
+	                                                    const string &write_conn_override = "",
+	                                                    const string &table_filter = "");
+
+	static void RegisterFunctions(BuiltinFunctions &set);
+};
+
+} // namespace duckdb
