@@ -109,6 +109,8 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("backward");
 	unreserved_keyword_map.insert("before");
 	unreserved_keyword_map.insert("begin");
+	unreserved_keyword_map.insert("branch");
+	unreserved_keyword_map.insert("branches");
 	unreserved_keyword_map.insert("cache");
 	unreserved_keyword_map.insert("call");
 	unreserved_keyword_map.insert("called");
@@ -241,6 +243,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("location");
 	unreserved_keyword_map.insert("lock");
 	unreserved_keyword_map.insert("locked");
+	unreserved_keyword_map.insert("log");
 	unreserved_keyword_map.insert("logged");
 	unreserved_keyword_map.insert("macro");
 	unreserved_keyword_map.insert("mapping");
@@ -586,6 +589,8 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("bigint");
 	bare_label_keyword_map.insert("bit");
 	bare_label_keyword_map.insert("boolean");
+	bare_label_keyword_map.insert("branch");
+	bare_label_keyword_map.insert("branches");
 	bare_label_keyword_map.insert("cache");
 	bare_label_keyword_map.insert("call");
 	bare_label_keyword_map.insert("called");
@@ -721,6 +726,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("location");
 	bare_label_keyword_map.insert("lock");
 	bare_label_keyword_map.insert("locked");
+	bare_label_keyword_map.insert("log");
 	bare_label_keyword_map.insert("logged");
 	bare_label_keyword_map.insert("macro");
 	bare_label_keyword_map.insert("map");

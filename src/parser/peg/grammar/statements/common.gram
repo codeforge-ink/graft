@@ -3,6 +3,7 @@ Program <- TopLevelStatement*
 TopLevelStatement <- Statement? (';'+ / EndOfInput)
 
 Statement <-
+	BranchStatement /
 	ExternalResourceStatement /
 	ExtensionRepositoryStatement /
 	CreateStatement /

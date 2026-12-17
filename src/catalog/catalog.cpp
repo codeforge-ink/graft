@@ -1,6 +1,9 @@
 #include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/catalog/catalog.hpp"
 
+#include "duckdb/branch/branch_manager.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/storage/storage_manager.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/catalog/catalog_entry/list.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
@@ -1076,8 +1079,20 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogTransaction transaction, const
 }
 
 CatalogEntryLookup Catalog::TryLookupEntryInternal(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) {
-	if (lookup_info.GetAtClause() && !SupportsTimeTravel()) {
-		return {nullptr, nullptr, ErrorData(BinderException("Catalog type does not support time travel"))};
+	if (lookup_info.GetAtClause()) {
+		if (!SupportsTimeTravel()) {
+			return {nullptr, nullptr, ErrorData(BinderException("Catalog type does not support time travel"))};
+		}
+		if (IsDuckCatalog() && db.HasStorageManager() && !db.GetStorageManager().InMemory()) {
+			auto &sf_storage = db.GetStorageManager().Cast<SingleFileStorageManager>();
+			if (sf_storage.IsBranched()) {
+				auto snapshot_catalog = sf_storage.GetBranchManager().ResolveAtClauseCatalog(*lookup_info.GetAtClause());
+				EntryLookupInfo stripped_lookup(lookup_info.GetCatalogType(), lookup_info.GetQualifiedName(), nullptr,
+				                                lookup_info.GetErrorContext());
+				auto sys_tx = CatalogTransaction::GetSystemTransaction(GetDatabase());
+				return snapshot_catalog->TryLookupEntry(sys_tx, stripped_lookup);
+			}
+		}
 	}
 	// the (possibly nested) schema qualification is everything up to the entry name; LookupSchema resolves it
 	auto &full_path = lookup_info.GetQualifiedName().Path();

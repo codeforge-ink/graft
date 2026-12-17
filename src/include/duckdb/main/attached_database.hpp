@@ -136,6 +136,8 @@ public:
 	StorageManager &GetStorageManager();
 	const StorageManager &GetStorageManager() const;
 	Catalog &GetCatalog();
+	//! Resets the in-memory DuckCatalog before reloading another branch snapshot.
+	void ResetCatalogForBranch();
 	TransactionManager &GetTransactionManager();
 	DatabaseInstance &GetDatabase() {
 		return db;

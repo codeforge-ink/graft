@@ -1,0 +1,88 @@
+# name: test/sql/branch/test_branch_persistence_gc.test
+# description: Test CoW branching persistence across restarts, multi-row-group CoW sharing, and Mark-and-Sweep GC
+# group: [branch]
+
+load {TEST_DIR}/branch_persist_gc.db
+
+# Create a multi-row-group table (>122880 rows) to verify RowGroup-level CoW sharing
+statement ok
+CREATE TABLE big_tbl AS SELECT i AS id, i * 10 AS val, 'payload_' || i::VARCHAR AS note FROM range(150000) t(i);
+
+statement ok
+CREATE BRANCH feat;
+
+statement ok
+USE BRANCH feat;
+
+# Modify only a few rows in the first RowGroup; the remaining RowGroups stay shared via CoW
+statement ok
+UPDATE big_tbl SET val = -1 WHERE id < 5;
+
+statement ok
+DELETE FROM big_tbl WHERE id BETWEEN 5 AND 9;
+
+statement ok
+INSERT INTO big_tbl VALUES (200000, 999, 'new_row');
+
+statement ok
+COMMIT BRANCH 'small delta on large table';
+
+# Restart database and verify persistence of active branch, historical commits, and shared data
+restart
+
+query III
+SELECT branch_name, is_active, head_commit_id >= 2 FROM branches() ORDER BY branch_name;
+----
+feat	true	true
+main	false	false
+
+query I
+SELECT count(*) FROM branch_log('feat') WHERE message = 'small delta on large table';
+----
+1
+
+query II
+SELECT count(*), sum(CASE WHEN val = -1 THEN 1 ELSE 0 END) FROM big_tbl;
+----
+149996	5
+
+query II
+SELECT count(*), sum(CASE WHEN val = -1 THEN 1 ELSE 0 END) FROM big_tbl AT (BRANCH => 'main');
+----
+150000	0
+
+# Switch to main, drop feat, and run VACUUM BRANCHES (Mark-and-Sweep GC)
+statement ok
+USE BRANCH main;
+
+query T
+DROP BRANCH feat;
+----
+feat
+
+statement ok
+VACUUM BRANCHES;
+
+# Run GC check via table function too (idempotent)
+query II
+SELECT reachable_commits, pruned_commits FROM branch_gc(true);
+----
+1	0
+
+# Restart again after GC to verify zero data corruption on surviving branch
+restart
+
+query III
+SELECT branch_name, is_active, head_commit_id FROM branches();
+----
+main	true	1
+
+query III
+SELECT count(*), min(id), max(id) FROM big_tbl;
+----
+150000	0	149999
+
+query I
+SELECT val FROM big_tbl WHERE id = 3;
+----
+30

@@ -85,6 +85,13 @@ public:
 
 	void MarkBlocksAsModified();
 	void ClearModifiedBlocks(const vector<MetaBlockPointer> &pointers);
+	//! Enable or disable CoW immutability (committed metadata blocks are sealed and never overwritten in-place)
+	void SetCoWImmutableMode(bool enabled);
+	bool IsCoWImmutableMode() const;
+	//! Seals all tracked metadata blocks so future allocations allocate fresh disk blocks
+	void SealAllBlocks();
+	//! Removes unreachable metadata blocks during branch Mark-and-Sweep GC
+	void PruneUnreachableMetadataBlocks(const unordered_set<block_id_t> &live_meta_blocks);
 	//! Sets the storage version of the file, which decides whether keeping a block also keeps its next block
 	void SetStorageVersion(StorageVersion storage_version);
 	//! The block that the next pointer of a block in use refers to, invalid at the end of its chain
@@ -108,6 +115,8 @@ protected:
 	//! Readers before v1.4.2 resolve the next pointer of a block when they enter it, so for files they can open the
 	//! block a kept block points to must stay a metadata block
 	bool keep_next_blocks = false;
+	//! When enabled, committed metadata blocks are never overwritten in-place or recycled on checkpoint
+	bool cow_immutable_mode = false;
 
 protected:
 	block_id_t AllocateNewBlock(unique_lock<mutex> &block_lock);

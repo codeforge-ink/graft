@@ -826,6 +826,14 @@ string PEGTransformerFactory::TransformTimestampAtUnit(PEGTransformer &transform
 	return "TIMESTAMP";
 }
 
+string PEGTransformerFactory::TransformBranchAtUnit(PEGTransformer &transformer) {
+	return "BRANCH";
+}
+
+string PEGTransformerFactory::TransformCommitAtUnit(PEGTransformer &transformer) {
+	return "COMMIT";
+}
+
 OrderType PEGTransformerFactory::TransformDescendingOrder(PEGTransformer &transformer) {
 	return OrderType::DESCENDING;
 }

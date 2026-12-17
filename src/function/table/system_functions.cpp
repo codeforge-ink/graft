@@ -1,4 +1,5 @@
 #include "duckdb/function/table/system_functions.hpp"
+#include "duckdb/branch/branch_functions.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
@@ -68,6 +69,7 @@ void BuiltinFunctions::RegisterSQLiteFunctions() {
 	EnableProfilingFun::RegisterFunction(*this);
 	TestAllTypesFun::RegisterFunction(*this);
 	TestVectorTypesFun::RegisterFunction(*this);
+	BranchFunctions::RegisterFunctions(*this);
 }
 
 } // namespace duckdb

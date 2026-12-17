@@ -105,9 +105,11 @@ TableAliasWithoutAs <- Identifier ColumnAliases?
 
 AtClause <- 'AT' Parens(AtSpecifier)
 AtSpecifier <- AtUnit '=>' Expression
-AtUnit <- VersionAtUnit / TimestampAtUnit
+AtUnit <- VersionAtUnit / TimestampAtUnit / BranchAtUnit / CommitAtUnit
 VersionAtUnit <- 'VERSION'
 TimestampAtUnit <- 'TIMESTAMP'
+BranchAtUnit <- 'BRANCH'
+CommitAtUnit <- 'COMMIT'
 
 JoinClause <- JoinByClause / RegularJoinClause / JoinWithoutOnClause / NearestJoinClause
 # NEAREST BY has two alternatives so PEG can backtrack: the bare form uses alias-less target mirrors (tried

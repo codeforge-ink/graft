@@ -20,6 +20,7 @@ public:
 
 public:
 	bool IsDuckCatalog() override;
+	bool SupportsTimeTravel() const override;
 	bool SupportsNestedSchemas() const override {
 		return true;
 	}

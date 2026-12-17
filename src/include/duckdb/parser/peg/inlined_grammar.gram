@@ -3,6 +3,7 @@ Program <- TopLevelStatement*
 TopLevelStatement <- Statement? (';'+ / EndOfInput)
 
 Statement <-
+	BranchStatement /
 	ExternalResourceStatement /
 	ExtensionRepositoryStatement /
 	CreateStatement /
@@ -212,6 +213,8 @@ BareLabelKeyword <- 'abort' /
 'backward' /
 'before' /
 'begin' /
+'branch' /
+'branches' /
 'between' /
 'bigint' /
 'bit' /
@@ -351,6 +354,7 @@ BareLabelKeyword <- 'abort' /
 'location' /
 'lock' /
 'locked' /
+'log' /
 'logged' /
 'macro' /
 'map' /
@@ -762,6 +766,8 @@ UnreservedKeyword <- 'ABORT' /
 'BACKWARD' /
 'BEFORE' /
 'BEGIN' /
+'BRANCH' /
+'BRANCHES' /
 'CACHE' /
 'CALL' /
 'CALLED' /
@@ -894,6 +900,7 @@ UnreservedKeyword <- 'ABORT' /
 'LOCATION' /
 'LOCK' /
 'LOCKED' /
+'LOG' /
 'LOGGED' /
 'MACRO' /
 'MAPPING' /
@@ -1150,6 +1157,28 @@ Database <- 'DATABASE'
 DatabasePath <- Expression
 AttachAlias <- 'AS' ColId
 AttachOptions <- GenericCopyOptionList
+
+BranchStatement <-
+	CreateBranchStatement /
+	UseBranchStatement /
+	DropBranchStatement /
+	CommitBranchStatement /
+	ResetBranchStatement /
+	ShowBranchesStatement /
+	ShowBranchLogStatement /
+	VacuumBranchesStatement
+
+BranchNameRef <- Identifier / StringLiteral
+BranchFromClause <- 'FROM' BranchNameRef
+
+CreateBranchStatement <- 'CREATE' 'BRANCH' BranchNameRef BranchFromClause?
+UseBranchStatement <- 'USE' 'BRANCH' BranchNameRef
+DropBranchStatement <- 'DROP' 'BRANCH' BranchNameRef
+CommitBranchStatement <- 'COMMIT' 'BRANCH' StringLiteral?
+ResetBranchStatement <- 'RESET' 'BRANCH' BranchNameRef 'TO' 'COMMIT' NumberLiteral
+ShowBranchesStatement <- 'SHOW' 'BRANCHES'
+ShowBranchLogStatement <- 'SHOW' 'BRANCH' 'LOG' BranchNameRef?
+VacuumBranchesStatement <- 'VACUUM' 'BRANCHES'
 
 CallStatement <- 'CALL' QualifiedTableFunction TableFunctionArguments
 
@@ -2258,9 +2287,11 @@ TableAliasWithoutAs <- Identifier ColumnAliases?
 
 AtClause <- 'AT' Parens(AtSpecifier)
 AtSpecifier <- AtUnit '=>' Expression
-AtUnit <- VersionAtUnit / TimestampAtUnit
+AtUnit <- VersionAtUnit / TimestampAtUnit / BranchAtUnit / CommitAtUnit
 VersionAtUnit <- 'VERSION'
 TimestampAtUnit <- 'TIMESTAMP'
+BranchAtUnit <- 'BRANCH'
+CommitAtUnit <- 'COMMIT'
 
 JoinClause <- JoinByClause / RegularJoinClause / JoinWithoutOnClause / NearestJoinClause
 # NEAREST BY has two alternatives so PEG can backtrack: the bare form uses alias-less target mirrors (tried

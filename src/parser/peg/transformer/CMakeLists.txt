@@ -8,6 +8,7 @@ add_library_unity(
   transform_alter.cpp
   transform_analyze.cpp
   transform_attach.cpp
+  transform_branch.cpp
   transform_call.cpp
   transform_checkpoint.cpp
   transform_comment.cpp

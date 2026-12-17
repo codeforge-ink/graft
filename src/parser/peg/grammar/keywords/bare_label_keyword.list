@@ -17,6 +17,8 @@ attribute
 backward
 before
 begin
+branch
+branches
 between
 bigint
 bit
@@ -156,6 +158,7 @@ local
 location
 lock
 locked
+log
 logged
 macro
 map

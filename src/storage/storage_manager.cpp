@@ -1,5 +1,6 @@
 #include "duckdb/storage/storage_manager.hpp"
 
+#include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/enums/checkpoint_abort.hpp"
 #include "duckdb/common/file_system.hpp"
@@ -415,6 +416,23 @@ SingleFileStorageManager::SingleFileStorageManager(AttachedDatabase &db, string 
     : StorageManager(db, std::move(path), options) {
 }
 
+SingleFileStorageManager::~SingleFileStorageManager() = default;
+
+bool SingleFileStorageManager::HasBranchManager() const {
+	return branch_manager != nullptr;
+}
+
+BranchManager &SingleFileStorageManager::GetBranchManager() {
+	if (!branch_manager) {
+		throw InternalException("BranchManager is not initialized for this database");
+	}
+	return *branch_manager;
+}
+
+bool SingleFileStorageManager::IsBranched() const {
+	return branch_manager && branch_manager->IsBranched();
+}
+
 void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 	if (InMemory()) {
 		block_manager = make_uniq<InMemoryBlockManager>(BufferManager::GetBufferManager(db), DEFAULT_BLOCK_ALLOC_SIZE,
@@ -515,6 +533,7 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 		sf_block_manager->CreateNewDatabase(context);
 		block_manager = std::move(sf_block_manager);
 		table_io_manager = make_uniq<SingleFileTableIOManager>(*block_manager, row_group_size);
+		branch_manager = make_uniq<BranchManager>(*this);
 		wal = make_uniq<WriteAheadLog>(*this, wal_path);
 
 	} else {
@@ -544,8 +563,13 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 		// and later adjust it when reading the file header.
 		auto sf_block_manager = make_uniq<SingleFileBlockManager>(db, path, options);
 		sf_block_manager->LoadExistingDatabase(context);
+		auto has_branch_root = sf_block_manager->HasBranchRoot();
 		block_manager = std::move(sf_block_manager);
 		table_io_manager = make_uniq<SingleFileTableIOManager>(*block_manager, row_group_size);
+		branch_manager = make_uniq<BranchManager>(*this);
+		if (has_branch_root) {
+			branch_manager->LoadFromStorage(context);
+		}
 
 		if (storage_options.block_alloc_size.IsValid()) {
 			// user-provided block alloc size

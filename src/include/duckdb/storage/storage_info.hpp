@@ -377,6 +377,8 @@ private:
 //! a checkpoint is performed, the active DatabaseHeader is switched by increasing the iteration count of the
 //! DatabaseHeader.
 struct DatabaseHeader {
+	static constexpr uint64_t BRANCH_MAGIC = 0x50474252414E4348ULL;
+
 	//! The iteration count, increases by 1 every time the storage is checkpointed.
 	uint64_t iteration = 0;
 	//! A pointer to the initial meta block
@@ -392,6 +394,10 @@ struct DatabaseHeader {
 	idx_t vector_size = 0;
 	//! The storage compatibility version
 	StorageVersion storage_compatibility = StorageVersion::INVALID;
+	//! Magic marker indicating CoW branch metadata is present in this header
+	uint64_t branch_magic = 0;
+	//! Pointer to the serialized BranchSuperblock metadata chain
+	idx_t branch_root_meta_block = idx_t(INVALID_BLOCK);
 
 	void Write(WriteStream &ser);
 	static DatabaseHeader Read(const MainHeader &header, ReadStream &source);

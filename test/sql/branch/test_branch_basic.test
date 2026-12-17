@@ -1,0 +1,166 @@
+# name: test/sql/branch/test_branch_basic.test
+# description: Test native CoW branching SQL syntax, isolation, schema divergence, AT (BRANCH/COMMIT), and RESET
+# group: [branch]
+
+load {TEST_DIR}/branch_basic.db
+
+statement ok
+CREATE TABLE orders (id INT, item VARCHAR, price DOUBLE);
+
+statement ok
+INSERT INTO orders VALUES (1, 'book', 100.0), (2, 'pen', 10.0), (3, 'lamp', 50.0);
+
+# Native top-level CREATE BRANCH and USE BRANCH
+statement ok
+CREATE BRANCH exp;
+
+query II
+USE BRANCH exp;
+----
+exp	1
+
+# Mutate data and schema on exp
+statement ok
+UPDATE orders SET price = 80.0 WHERE id = 1;
+
+statement ok
+DELETE FROM orders WHERE id = 2;
+
+statement ok
+INSERT INTO orders VALUES (4, 'desk', 300.0);
+
+statement ok
+ALTER TABLE orders ADD COLUMN tag VARCHAR DEFAULT 'sale';
+
+statement ok
+CREATE TABLE exp_only (k INT);
+
+statement ok
+INSERT INTO exp_only VALUES (42);
+
+statement ok
+COMMIT BRANCH 'discount and schema change';
+
+# Active branch sees exp changes
+query IIRT
+SELECT id, item, price, tag FROM orders ORDER BY id;
+----
+1	book	80.0	sale
+3	lamp	50.0	sale
+4	desk	300.0	sale
+
+# Cross-branch time-travel query via AT (BRANCH => 'main') and AT (COMMIT => 1)
+query IIR
+SELECT id, item, price FROM orders AT (BRANCH => 'main') ORDER BY id;
+----
+1	book	100.0
+2	pen	10.0
+3	lamp	50.0
+
+query IIR
+SELECT id, item, price FROM orders AT (COMMIT => 1) ORDER BY id;
+----
+1	book	100.0
+2	pen	10.0
+3	lamp	50.0
+
+# Cross-branch JOIN comparing main vs exp prices in a single SQL query
+query IRRR
+SELECT a.id, a.price AS main_price, b.price AS exp_price, b.price - a.price AS delta
+FROM orders a AT (BRANCH => 'main')
+JOIN orders b AT (BRANCH => 'exp') USING (id)
+WHERE a.price <> b.price
+ORDER BY a.id;
+----
+1	100.0	80.0	-20.0
+
+# Create a child branch from exp using native SQL
+statement ok
+CREATE BRANCH exp_child FROM exp;
+
+statement ok
+SHOW BRANCHES;
+
+query III
+SELECT branch_name, is_active, head_commit_id > 1 FROM branches() ORDER BY branch_name;
+----
+exp	true	true
+exp_child	false	true
+main	false	false
+
+query I
+SELECT (SELECT head_commit_id FROM branches() WHERE branch_name = 'exp')
+     = (SELECT head_commit_id FROM branches() WHERE branch_name = 'exp_child');
+----
+true
+
+statement ok
+SHOW BRANCH LOG exp;
+
+query I
+SELECT count(*) FROM branch_log('exp') WHERE message = 'discount and schema change';
+----
+1
+
+query I
+SELECT count(*) FROM branch_log('exp') WHERE message = 'Initial commit';
+----
+1
+
+# Switch back to main: untouched data & untouched schema
+query II
+USE BRANCH main;
+----
+main	1
+
+query IIR
+SELECT * FROM orders ORDER BY id;
+----
+1	book	100.0
+2	pen	10.0
+3	lamp	50.0
+
+statement error
+SELECT * FROM exp_only;
+----
+<REGEX>:Catalog Error:.*exp_only.*
+
+# Reset exp back to commit 1 using native SQL
+query II
+RESET BRANCH exp TO COMMIT 1;
+----
+exp	1
+
+query IIR
+SELECT id, item, price FROM orders AT (BRANCH => 'exp') ORDER BY id;
+----
+1	book	100.0
+2	pen	10.0
+3	lamp	50.0
+
+# Guardrails and error cases
+statement error
+CREATE BRANCH main;
+----
+<REGEX>:Invalid Input Error:.*already exists.*
+
+statement error
+DROP BRANCH main;
+----
+<REGEX>:Invalid Input Error:.*Cannot drop the currently active branch.*
+
+statement error
+USE BRANCH does_not_exist;
+----
+<REGEX>:Invalid Input Error:.*does not exist.*
+
+statement ok
+BEGIN TRANSACTION;
+
+statement error
+CREATE BRANCH tx_branch;
+----
+<REGEX>:TransactionContext Error:.*explicit transaction.*
+
+statement ok
+ROLLBACK;

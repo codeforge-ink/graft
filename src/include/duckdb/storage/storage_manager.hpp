@@ -18,8 +18,10 @@
 
 namespace duckdb {
 struct AttachOptions;
+class AttachedDatabase;
 class ActiveCheckpointWrapper;
 class BlockManager;
+class BranchManager;
 class Catalog;
 class CheckpointWriter;
 class DataTable;
@@ -217,8 +219,14 @@ public:
 	unique_ptr<BlockManager> block_manager;
 	//! The table I/O manager.
 	unique_ptr<TableIOManager> table_io_manager;
+	//! CoW branch manager for persistent single-file databases.
+	unique_ptr<BranchManager> branch_manager;
 
 public:
+	~SingleFileStorageManager() override;
+	bool HasBranchManager() const;
+	BranchManager &GetBranchManager();
+	bool IsBranched() const;
 	bool AutomaticCheckpoint(idx_t estimated_wal_bytes) override;
 	unique_ptr<StorageCommitState> GenStorageCommitState(WriteAheadLog &wal) override;
 	bool IsCheckpointClean(MetaBlockPointer checkpoint_id) override;

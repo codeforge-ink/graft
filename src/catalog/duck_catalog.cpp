@@ -1,4 +1,5 @@
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/catalog/dependency_manager.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
 #include "duckdb/storage/storage_manager.hpp"
@@ -48,6 +49,18 @@ void DuckCatalog::Initialize(bool load_builtin) {
 
 bool DuckCatalog::IsDuckCatalog() {
 	return true;
+}
+
+bool DuckCatalog::SupportsTimeTravel() const {
+	if (!db.HasStorageManager()) {
+		return false;
+	}
+	auto &storage = db.GetStorageManager();
+	if (storage.InMemory()) {
+		return false;
+	}
+	auto &sf_storage = storage.Cast<SingleFileStorageManager>();
+	return sf_storage.IsBranched();
 }
 
 bool DuckCatalog::SupportsMultipleDMLCTEs() const {

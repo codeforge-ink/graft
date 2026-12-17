@@ -1,5 +1,6 @@
 #include "duckdb/storage/checkpoint_manager.hpp"
 
+#include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
@@ -293,6 +294,9 @@ void SingleFileCheckpointWriter::CreateCheckpoint() {
 	header.meta_block = meta_block.block_pointer;
 	header.block_alloc_size = block_manager.GetBlockAllocSize();
 	header.vector_size = STANDARD_VECTOR_SIZE;
+	if (storage_manager.HasBranchManager() && storage_manager.GetBranchManager().IsBranched()) {
+		storage_manager.GetBranchManager().OnCheckpointWriteHeader(context, header, meta_block);
+	}
 	block_manager.WriteHeader(context, header);
 
 	auto debug_verify_blocks = Settings::Get<DebugVerifyBlocksSetting>(db.GetDatabase());
@@ -389,8 +393,14 @@ MetadataManager &SingleFileCheckpointReader::GetMetadataManager() {
 
 void SingleFileCheckpointReader::LoadFromStorage() {
 	auto &block_manager = *storage.block_manager;
-	auto &metadata_manager = GetMetadataManager();
 	MetaBlockPointer meta_block(block_manager.GetMetaBlock(), 0);
+	LoadFromMetaBlock(meta_block);
+}
+
+void SingleFileCheckpointReader::LoadFromMetaBlock(MetaBlockPointer meta_block,
+                                                   optional_ptr<vector<MetaBlockPointer>> read_pointers) {
+	auto &block_manager = *storage.block_manager;
+	auto &metadata_manager = GetMetadataManager();
 	if (!meta_block.IsValid()) {
 		// storage is empty
 		return;
@@ -404,7 +414,7 @@ void SingleFileCheckpointReader::LoadFromStorage() {
 	}
 
 	// create the MetadataReader to read from the storage
-	MetadataReader reader(metadata_manager, meta_block);
+	MetadataReader reader(metadata_manager, meta_block, read_pointers);
 	auto transaction = CatalogTransaction::GetSystemTransaction(catalog.GetDatabase());
 	LoadCheckpoint(transaction, reader);
 }

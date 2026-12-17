@@ -1,0 +1,21 @@
+BranchStatement <-
+	CreateBranchStatement /
+	UseBranchStatement /
+	DropBranchStatement /
+	CommitBranchStatement /
+	ResetBranchStatement /
+	ShowBranchesStatement /
+	ShowBranchLogStatement /
+	VacuumBranchesStatement
+
+BranchNameRef <- Identifier / StringLiteral
+BranchFromClause <- 'FROM' BranchNameRef
+
+CreateBranchStatement <- 'CREATE' 'BRANCH' BranchNameRef BranchFromClause?
+UseBranchStatement <- 'USE' 'BRANCH' BranchNameRef
+DropBranchStatement <- 'DROP' 'BRANCH' BranchNameRef
+CommitBranchStatement <- 'COMMIT' 'BRANCH' StringLiteral?
+ResetBranchStatement <- 'RESET' 'BRANCH' BranchNameRef 'TO' 'COMMIT' NumberLiteral
+ShowBranchesStatement <- 'SHOW' 'BRANCHES'
+ShowBranchLogStatement <- 'SHOW' 'BRANCH' 'LOG' BranchNameRef?
+VacuumBranchesStatement <- 'VACUUM' 'BRANCHES'

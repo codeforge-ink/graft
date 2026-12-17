@@ -342,6 +342,11 @@ Catalog &AttachedDatabase::GetCatalog() {
 	return *catalog;
 }
 
+void AttachedDatabase::ResetCatalogForBranch() {
+	catalog = make_uniq<DuckCatalog>(*this);
+	catalog->Initialize(false);
+}
+
 TransactionManager &AttachedDatabase::GetTransactionManager() {
 	return *transaction_manager;
 }

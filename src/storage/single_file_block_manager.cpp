@@ -286,6 +286,10 @@ void DatabaseHeader::Write(WriteStream &ser) {
 	} else {
 		ser.Write<idx_t>(static_cast<idx_t>(storage_compatibility));
 	}
+	if (branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+		ser.Write<uint64_t>(branch_magic);
+		ser.Write<idx_t>(branch_root_meta_block);
+	}
 }
 
 void DatabaseHeader::SetStorageVersionInDatabaseHeader(DatabaseHeader &header, StorageVersion main_version,
@@ -374,6 +378,13 @@ DatabaseHeader DatabaseHeader::Read(const MainHeader &main_header, ReadStream &s
 	auto database_header_storage_version = static_cast<StorageVersion>(h_storage_version);
 	SetStorageVersionInDatabaseHeader(header, static_cast<StorageVersion>(main_header.version_number),
 	                                  database_header_storage_version);
+
+	// optional CoW branch superblock pointer stored in unused trailing bytes of the 4KB header
+	auto maybe_branch_magic = source.Read<uint64_t>();
+	if (maybe_branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+		header.branch_magic = maybe_branch_magic;
+		header.branch_root_meta_block = source.Read<idx_t>();
+	}
 
 	return header;
 }
@@ -539,6 +550,9 @@ void SingleFileBlockManager::CreateNewDatabase(QueryContext context) {
 	options.version_number = GetVersionNumber();
 	db.GetStorageManager().SetStorageVersion(options.storage_version);
 	GetMetadataManager().SetStorageVersion(options.storage_version);
+	if (cow_mode) {
+		GetMetadataManager().SetCoWImmutableMode(true);
+	}
 	AddStorageVersionTag();
 
 	MainHeader main_header = ConstructMainHeader(options.version_number);
@@ -835,6 +849,13 @@ void SingleFileBlockManager::Initialize(const DatabaseHeader &header, const opti
 	free_list_id = header.free_list;
 	meta_block = header.meta_block;
 	iteration_count = header.iteration;
+	if (header.branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+		branch_root_meta_block = header.branch_root_meta_block;
+		cow_mode = true;
+	} else {
+		branch_root_meta_block = idx_t(INVALID_BLOCK);
+		cow_mode = false;
+	}
 	if (header.block_count > static_cast<uint64_t>(NumericLimits<block_id_t>::Maximum())) {
 		throw DataCorruptionException("Corrupt database file: invalid block count %llu", header.block_count);
 	}
@@ -861,6 +882,9 @@ void SingleFileBlockManager::Initialize(const DatabaseHeader &header, const opti
 
 	db.GetStorageManager().SetStorageVersion(options.storage_version);
 	GetMetadataManager().SetStorageVersion(options.storage_version);
+	if (cow_mode) {
+		GetMetadataManager().SetCoWImmutableMode(true);
+	}
 
 	if (block_alloc_size.IsValid() && block_alloc_size.GetIndex() != header.block_alloc_size) {
 		throw InvalidInputException(
@@ -903,7 +927,11 @@ void SingleFileBlockManager::LoadFreeList(QueryContext context) {
 		multi_use_blocks[block_id] = usage_count;
 	}
 	GetMetadataManager().Read(reader);
-	GetMetadataManager().MarkBlocksAsModified();
+	if (cow_mode) {
+		GetMetadataManager().SealAllBlocks();
+	} else {
+		GetMetadataManager().MarkBlocksAsModified();
+	}
 }
 
 bool SingleFileBlockManager::IsRootBlock(MetaBlockPointer root) {
@@ -980,6 +1008,16 @@ void SingleFileBlockManager::MarkBlockAsModified(block_id_t block_id) {
 	unique_lock<mutex> lock(single_file_block_lock);
 	D_ASSERT(block_id >= 0);
 	D_ASSERT(block_id < max_block);
+
+	if (cow_mode) {
+		// Committed blocks stay immutable until explicit branch Mark-and-Sweep GC.
+		auto newly_used_entry = newly_used_blocks.find(block_id);
+		if (newly_used_entry != newly_used_blocks.end()) {
+			newly_used_blocks.erase(block_id);
+			AddFreeBlock(lock, block_id);
+		}
+		return;
+	}
 
 	// check if the block is a multi-use block
 	auto entry = multi_use_blocks.find(block_id);
@@ -1249,6 +1287,9 @@ void SingleFileBlockManager::Truncate() {
 	BlockManager::Truncate();
 
 	lock_guard<mutex> guard(single_file_block_lock);
+	if (cow_mode) {
+		return;
+	}
 	idx_t blocks_to_truncate = 0;
 	// reverse iterate over the free-list
 	for (auto entry = free_list.rbegin(); entry != free_list.rend(); entry++) {
@@ -1354,12 +1395,24 @@ void SingleFileBlockManager::WriteHeader(QueryContext context, DatabaseHeader he
 	unique_lock<mutex> lock(single_file_block_lock);
 	// set the iteration count
 	header.iteration = ++iteration_count;
+	meta_block = header.meta_block;
+	if (cow_mode) {
+		if (header.branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+			branch_root_meta_block = header.branch_root_meta_block;
+		} else if (branch_root_meta_block != idx_t(INVALID_BLOCK)) {
+			header.branch_magic = DatabaseHeader::BRANCH_MAGIC;
+			header.branch_root_meta_block = branch_root_meta_block;
+		}
+	}
 
 	set<block_id_t> all_free_blocks = free_list;
 	all_free_blocks.insert(free_blocks_in_use.begin(), free_blocks_in_use.end());
-	auto checkpoint_freed_blocks = modified_blocks;
-	for (auto &block : checkpoint_freed_blocks) {
-		all_free_blocks.insert(block);
+	unordered_set<block_id_t> checkpoint_freed_blocks;
+	if (!cow_mode) {
+		checkpoint_freed_blocks = modified_blocks;
+		for (auto &block : checkpoint_freed_blocks) {
+			all_free_blocks.insert(block);
+		}
 	}
 	auto written_multi_use_blocks = multi_use_blocks;
 	// newly used blocks are still free blocks for this checkpoint - so add them to the free list that we write
@@ -1443,7 +1496,89 @@ void SingleFileBlockManager::WriteHeader(QueryContext context, DatabaseHeader he
 		}
 	}
 	// Release the free fully freed blocks to the filesystem.
-	TrimFreeBlocks(fully_freed_blocks);
+	if (!cow_mode) {
+		TrimFreeBlocks(fully_freed_blocks);
+	} else {
+		metadata_manager.SealAllBlocks();
+	}
+}
+
+void SingleFileBlockManager::SetCoWMode(bool enabled) {
+	{
+		lock_guard<mutex> guard(single_file_block_lock);
+		cow_mode = enabled;
+		if (enabled) {
+			modified_blocks.clear();
+		}
+	}
+	GetMetadataManager().SetCoWImmutableMode(enabled);
+	if (enabled) {
+		GetMetadataManager().SealAllBlocks();
+	}
+}
+
+bool SingleFileBlockManager::IsCoWMode() const {
+	return cow_mode;
+}
+
+bool SingleFileBlockManager::HasBranchRoot() const {
+	return branch_root_meta_block != idx_t(INVALID_BLOCK);
+}
+
+idx_t SingleFileBlockManager::GetBranchRootMetaBlock() const {
+	return branch_root_meta_block;
+}
+
+void SingleFileBlockManager::SetBranchRootMetaBlock(idx_t root_meta_block) {
+	lock_guard<mutex> guard(single_file_block_lock);
+	branch_root_meta_block = root_meta_block;
+}
+
+void SingleFileBlockManager::SetMetaBlock(idx_t new_meta_block) {
+	lock_guard<mutex> guard(single_file_block_lock);
+	meta_block = new_meta_block;
+}
+
+idx_t SingleFileBlockManager::ReclaimUnreachableBlocks(QueryContext context,
+                                                       const unordered_set<block_id_t> &live_blocks) {
+	set<block_id_t> newly_reclaimed;
+	{
+		unique_lock<mutex> guard(single_file_block_lock);
+		free_list.clear();
+		free_blocks_in_use.clear();
+		modified_blocks.clear();
+		multi_use_blocks.clear();
+		for (block_id_t id = 0; id < max_block; id++) {
+			if (live_blocks.find(id) != live_blocks.end()) {
+				continue;
+			}
+			if (newly_used_blocks.find(id) != newly_used_blocks.end()) {
+				continue;
+			}
+			if (AddFreeBlock(guard, id)) {
+				newly_reclaimed.insert(id);
+			}
+		}
+		// Truncate contiguous trailing free blocks at the end of the file.
+		idx_t blocks_to_truncate = 0;
+		for (auto entry = free_list.rbegin(); entry != free_list.rend(); entry++) {
+			auto block_id = *entry;
+			if (block_id + 1 != max_block) {
+				break;
+			}
+			blocks_to_truncate++;
+			max_block--;
+		}
+		if (blocks_to_truncate > 0) {
+			free_list.erase(free_list.lower_bound(max_block), free_list.end());
+		}
+		auto new_size = NumericCast<idx_t>(BLOCK_START + NumericCast<idx_t>(max_block) * GetBlockAllocSize());
+		if (blocks_to_truncate > 0 || handle->GetFileSize() > new_size) {
+			handle->Truncate(new_size);
+		}
+	}
+	TrimFreeBlocks(newly_reclaimed);
+	return newly_reclaimed.size();
 }
 
 void SingleFileBlockManager::FileSync() {

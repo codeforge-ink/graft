@@ -108,6 +108,15 @@ SQLStatement:
     - TriggerBody
     - UpdateStatement
     - UseStatement
+    - BranchStatement
+    - CreateBranchStatement
+    - UseBranchStatement
+    - DropBranchStatement
+    - CommitBranchStatement
+    - ResetBranchStatement
+    - ShowBranchesStatement
+    - ShowBranchLogStatement
+    - VacuumBranchesStatement
     - VacuumStatement
     - PragmaAssignOrFunction
     - AttachToExternalResource
@@ -1105,6 +1114,10 @@ String:
     - AtUnit
     - VersionAtUnit
     - TimestampAtUnit
+    - BranchAtUnit
+    - CommitAtUnit
+    - BranchNameRef
+    - BranchFromClause
     - TrimDirection
     - TrimBoth
     - TrimLeading

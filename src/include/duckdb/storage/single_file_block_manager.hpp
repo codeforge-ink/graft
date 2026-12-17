@@ -146,6 +146,16 @@ public:
 		return options.db_identifier;
 	}
 
+	//! CoW branching storage controls
+	void SetCoWMode(bool enabled);
+	bool IsCoWMode() const;
+	bool HasBranchRoot() const;
+	idx_t GetBranchRootMetaBlock() const;
+	void SetBranchRootMetaBlock(idx_t root_meta_block);
+	void SetMetaBlock(idx_t new_meta_block);
+	//! Reclaims blocks not in live_blocks during explicit branch GC and truncates trailing free blocks
+	idx_t ReclaimUnreachableBlocks(QueryContext context, const unordered_set<block_id_t> &live_blocks);
+
 private:
 	//! Rewrites the main header
 	//! Usage should be avoided
@@ -234,5 +244,9 @@ private:
 	StorageManagerOptions options;
 	//! Lock for performing various operations in the single file block manager
 	mutex single_file_block_lock;
+	//! When enabled, committed blocks are immutable until explicit branch GC
+	bool cow_mode = false;
+	//! Pointer to serialized BranchSuperblock metadata chain (INVALID_BLOCK if unbranched)
+	idx_t branch_root_meta_block = idx_t(INVALID_BLOCK);
 };
 } // namespace duckdb

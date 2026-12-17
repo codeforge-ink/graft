@@ -401,8 +401,41 @@ void MetadataBlock::FreeBlocksFromInteger(idx_t free_list) {
 	free_blocks = BlocksFromInteger(free_list);
 }
 
+void MetadataManager::SetCoWImmutableMode(bool enabled) {
+	lock_guard<mutex> guard(block_lock);
+	cow_immutable_mode = enabled;
+}
+
+bool MetadataManager::IsCoWImmutableMode() const {
+	lock_guard<mutex> guard(block_lock);
+	return cow_immutable_mode;
+}
+
+void MetadataManager::SealAllBlocks() {
+	lock_guard<mutex> guard(block_lock);
+	for (auto &kv : blocks) {
+		kv.second.free_blocks.clear();
+	}
+}
+
+void MetadataManager::PruneUnreachableMetadataBlocks(const unordered_set<block_id_t> &live_meta_blocks) {
+	lock_guard<mutex> guard(block_lock);
+	for (auto it = blocks.begin(); it != blocks.end();) {
+		if (live_meta_blocks.find(it->first) == live_meta_blocks.end()) {
+			it = blocks.erase(it);
+		} else {
+			++it;
+		}
+	}
+	modified_blocks.clear();
+}
+
 void MetadataManager::MarkBlocksAsModified() {
 	unique_lock<mutex> guard(block_lock);
+	if (cow_immutable_mode) {
+		modified_blocks.clear();
+		return;
+	}
 	// for any blocks that were modified in the last checkpoint - set them to free blocks currently
 	for (auto &kv : modified_blocks) {
 		auto block_id = kv.first;
@@ -439,6 +472,12 @@ void MetadataManager::MarkBlocksAsModified() {
 void MetadataManager::ClearModifiedBlocks(const vector<MetaBlockPointer> &pointers) {
 	if (pointers.empty()) {
 		return;
+	}
+	{
+		lock_guard<mutex> guard(block_lock);
+		if (cow_immutable_mode) {
+			return;
+		}
 	}
 	vector<MetaBlockPointer> next_pointers;
 	if (keep_next_blocks) {
@@ -488,6 +527,9 @@ MetaBlockPointer MetadataManager::GetNextBlock(MetaBlockPointer pointer) {
 
 bool MetadataManager::BlockIsModified(const MetaBlockPointer &pointer) {
 	unique_lock<mutex> guard(block_lock);
+	if (cow_immutable_mode) {
+		return false;
+	}
 	auto block_id = pointer.GetBlockId();
 	auto entry = blocks.find(block_id);
 	if (entry == blocks.end()) {
@@ -499,6 +541,9 @@ bool MetadataManager::BlockIsModified(const MetaBlockPointer &pointer) {
 
 bool MetadataManager::BlockHasBeenCleared(const MetaBlockPointer &pointer) {
 	unique_lock<mutex> guard(block_lock);
+	if (cow_immutable_mode) {
+		return true;
+	}
 	auto block_id = pointer.GetBlockId();
 	auto block_index = pointer.GetBlockIndex();
 	auto entry = modified_blocks.find(block_id);

@@ -125,8 +125,12 @@ public:
 	explicit SingleFileCheckpointReader(SingleFileStorageManager &storage)
 	    : CheckpointReader(Catalog::GetCatalog(storage.GetAttached())), storage(storage) {
 	}
+	SingleFileCheckpointReader(SingleFileStorageManager &storage, Catalog &target_catalog)
+	    : CheckpointReader(target_catalog), storage(storage) {
+	}
 
 	void LoadFromStorage();
+	void LoadFromMetaBlock(MetaBlockPointer meta_block, optional_ptr<vector<MetaBlockPointer>> read_pointers = nullptr);
 	MetadataManager &GetMetadataManager();
 
 	//! The database
