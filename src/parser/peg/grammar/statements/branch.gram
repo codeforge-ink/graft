@@ -6,10 +6,14 @@ BranchStatement <-
 	ResetBranchStatement /
 	ShowBranchesStatement /
 	ShowBranchLogStatement /
-	VacuumBranchesStatement
+	VacuumBranchesStatement /
+	MountPgStatement /
+	FreezeTableStatement /
+	ShowPgTablesStatement
 
 BranchNameRef <- Identifier / StringLiteral
 BranchFromClause <- 'FROM' BranchNameRef
+MountPgSchemaClause <- 'SCHEMA' BranchNameRef
 
 CreateBranchStatement <- 'CREATE' 'BRANCH' BranchNameRef BranchFromClause?
 UseBranchStatement <- 'USE' 'BRANCH' BranchNameRef
@@ -19,3 +23,6 @@ ResetBranchStatement <- 'RESET' 'BRANCH' BranchNameRef 'TO' 'COMMIT' NumberLiter
 ShowBranchesStatement <- 'SHOW' 'BRANCHES'
 ShowBranchLogStatement <- 'SHOW' 'BRANCH' 'LOG' BranchNameRef?
 VacuumBranchesStatement <- 'VACUUM' 'BRANCHES'
+MountPgStatement <- 'MOUNT' 'PG' StringLiteral MountPgSchemaClause?
+FreezeTableStatement <- 'FREEZE' 'TABLE' BranchNameRef
+ShowPgTablesStatement <- 'SHOW' 'PG' 'TABLES'

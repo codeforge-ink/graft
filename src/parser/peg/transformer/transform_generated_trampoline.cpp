@@ -83,6 +83,8 @@ static const TransformChildPlan FRAME_CHILDREN_DropBranchStatement[] = {{PEGRule
 static const TransformFramePlan FRAME_PLAN_DropBranchStatement = {FRAME_CHILDREN_DropBranchStatement, 1, 1, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_ShowBranchLogStatement[] = {{PEGRuleId::BranchNameRef, TransformChildKind::OPTIONAL, 3, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_ShowBranchLogStatement = {FRAME_CHILDREN_ShowBranchLogStatement, 1, 1, false, 0, {}};
+static const TransformChildPlan FRAME_CHILDREN_MountPgStatement[] = {{PEGRuleId::MountPgSchemaClause, TransformChildKind::OPTIONAL, 3, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
+static const TransformFramePlan FRAME_PLAN_MountPgStatement = {FRAME_CHILDREN_MountPgStatement, 1, 1, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_CallStatement[] = {{PEGRuleId::TableFunctionArguments, TransformChildKind::REQUIRED, 2, 1, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::QualifiedTableFunction, TransformChildKind::REQUIRED, 1, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_CallStatement = {FRAME_CHILDREN_CallStatement, 2, 2, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_CheckpointStatement[] = {{PEGRuleId::CheckpointForce, TransformChildKind::OPTIONAL, 0, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
@@ -1061,6 +1063,7 @@ static const TransformFrameOps GENERATED_FRAME_OPS[] = {
     {"BranchStatement", &PEGTransformerFactory::InitializePlannedChoiceTrampoline, &PEGTransformerFactory::FinalizePassthroughTrampoline, &FRAME_PLAN_ChoiceThrow},
     {"BranchNameRef", &PEGTransformerFactory::InitializePlannedChoiceTrampoline, &PEGTransformerFactory::FinalizeBranchNameRefTrampoline, &FRAME_PLAN_ChoiceEarlyIdentifierKeywordStringOperatorThrow},
     {"BranchFromClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeBranchFromClauseTrampoline, &FRAME_PLAN_BranchFromClause},
+    {"MountPgSchemaClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeMountPgSchemaClauseTrampoline, &FRAME_PLAN_BranchFromClause},
     {"CreateBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCreateBranchStatementTrampoline, &FRAME_PLAN_CreateBranchStatement},
     {"UseBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeUseBranchStatementTrampoline, &FRAME_PLAN_DropBranchStatement},
     {"DropBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeDropBranchStatementTrampoline, &FRAME_PLAN_DropBranchStatement},
@@ -1069,6 +1072,9 @@ static const TransformFrameOps GENERATED_FRAME_OPS[] = {
     {"ShowBranchesStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeShowBranchesStatementTrampoline, &FRAME_PLAN_Leaf},
     {"ShowBranchLogStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeShowBranchLogStatementTrampoline, &FRAME_PLAN_ShowBranchLogStatement},
     {"VacuumBranchesStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeVacuumBranchesStatementTrampoline, &FRAME_PLAN_Leaf},
+    {"MountPgStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeMountPgStatementTrampoline, &FRAME_PLAN_MountPgStatement},
+    {"FreezeTableStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeFreezeTableStatementTrampoline, &FRAME_PLAN_DropBranchStatement},
+    {"ShowPgTablesStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeShowPgTablesStatementTrampoline, &FRAME_PLAN_Leaf},
     {"CallStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCallStatementTrampoline, &FRAME_PLAN_CallStatement},
     {"CheckpointStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCheckpointStatementTrampoline, &FRAME_PLAN_CheckpointStatement},
     {"CheckpointForce", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCheckpointForceTrampoline, &FRAME_PLAN_Leaf},
@@ -2644,6 +2650,12 @@ arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeBranchFromClauseT
 	return transformer.MakeResult<string>(result);
 }
 
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeMountPgSchemaClauseTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto branch_name_ref = process.TakeResult<string>(0);
+	auto result = TransformMountPgSchemaClause(transformer, branch_name_ref);
+	return transformer.MakeResult<string>(result);
+}
+
 arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeCreateBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
 	auto branch_name_ref = process.TakeResult<string>(0);
 	optional<string> branch_from_clause {};
@@ -2701,6 +2713,28 @@ arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeShowBranchLogStat
 
 arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeVacuumBranchesStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
 	auto result = TransformVacuumBranchesStatement(transformer);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeMountPgStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto &list_pr = process.parse_result.Cast<ListParseResult>();
+	auto string_literal = TransformStringLiteral(transformer, list_pr.GetChild(2));
+	optional<string> mount_pg_schema_clause {};
+	if (process.child_results[0]) {
+		mount_pg_schema_clause = process.TakeResult<string>(0);
+	}
+	auto result = TransformMountPgStatement(transformer, string_literal, mount_pg_schema_clause);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeFreezeTableStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto branch_name_ref = process.TakeResult<string>(0);
+	auto result = TransformFreezeTableStatement(transformer, branch_name_ref);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeShowPgTablesStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto result = TransformShowPgTablesStatement(transformer);
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
 }
 

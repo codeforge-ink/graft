@@ -5,6 +5,8 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay_dml.hpp"
 
 namespace duckdb {
 
@@ -12,6 +14,12 @@ PhysicalOperator &DuckCatalog::PlanDelete(ClientContext &context, PhysicalPlanGe
                                           PhysicalOperator &plan) {
 	// Get the row_id column index.
 	auto &bound_ref = op.expressions[0]->Cast<BoundReferenceExpression>();
+	if (PgOverlayHelpers::IsLivePgOverlay(op.table.Cast<DuckTableEntry>())) {
+		auto &overlay_del = planner.Make<PhysicalPgOverlayDelete>(op.types, op.table.Cast<DuckTableEntry>(),
+		                                                          bound_ref.Index(), op.estimated_cardinality);
+		overlay_del.children.push_back(plan);
+		return overlay_del;
+	}
 	// Convert storage-column-to-expression mappings to storage-column-to-chunk mappings.
 	auto return_columns = std::move(op.return_columns);
 	for (auto &return_column_idx : return_columns) {

@@ -117,6 +117,9 @@ SQLStatement:
     - ShowBranchesStatement
     - ShowBranchLogStatement
     - VacuumBranchesStatement
+    - MountPgStatement
+    - FreezeTableStatement
+    - ShowPgTablesStatement
     - VacuumStatement
     - PragmaAssignOrFunction
     - AttachToExternalResource
@@ -1118,6 +1121,7 @@ String:
     - CommitAtUnit
     - BranchNameRef
     - BranchFromClause
+    - MountPgSchemaClause
     - TrimDirection
     - TrimBoth
     - TrimLeading

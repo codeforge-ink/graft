@@ -171,6 +171,7 @@ merge
 method
 minvalue
 mode
+mount
 move
 name
 names
@@ -211,6 +212,7 @@ passing
 password
 percent
 persistent
+pg
 plans
 policy
 position

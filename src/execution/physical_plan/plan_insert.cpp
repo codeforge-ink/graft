@@ -8,6 +8,8 @@
 #include "duckdb/execution/operator/persistent/physical_batch_insert.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay_dml.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -106,6 +108,15 @@ PhysicalOperator &PhysicalPlanGenerator::ResolveDefaultsProjection(LogicalInsert
 PhysicalOperator &DuckCatalog::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
                                           optional_ptr<PhysicalOperator> plan) {
 	D_ASSERT(plan);
+	if (PgOverlayHelpers::IsLivePgOverlay(op.table.Cast<DuckTableEntry>())) {
+		if (!op.column_index_map.empty()) {
+			plan = planner.ResolveDefaultsProjection(op, *plan);
+		}
+		auto &overlay_insert = planner.Make<PhysicalPgOverlayInsert>(op.types, op.table.Cast<DuckTableEntry>(),
+		                                                             op.estimated_cardinality);
+		overlay_insert.children.push_back(*plan);
+		return overlay_insert;
+	}
 	bool parallel_streaming_insert = !PhysicalPlanGenerator::PreserveInsertionOrder(context, *plan);
 	bool use_batch_index = PhysicalPlanGenerator::UseBatchIndex(context, *plan);
 	auto num_threads = TaskScheduler::GetScheduler(context).NumberOfThreads();

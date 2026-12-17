@@ -4,11 +4,20 @@
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay_dml.hpp"
 
 namespace duckdb {
 
 PhysicalOperator &DuckCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
                                           PhysicalOperator &plan) {
+	if (PgOverlayHelpers::IsLivePgOverlay(op.table.Cast<DuckTableEntry>())) {
+		auto &overlay_upd = planner.Make<PhysicalPgOverlayUpdate>(
+		    op.types, op.table.Cast<DuckTableEntry>(), op.columns, std::move(op.expressions),
+		    std::move(op.bound_defaults), op.estimated_cardinality);
+		overlay_upd.children.push_back(plan);
+		return overlay_upd;
+	}
 	auto &update = planner.Make<PhysicalUpdate>(op.types, op.table.Cast<DuckTableEntry>(), op.table.GetStorage(),
 	                                            op.columns, std::move(op.expressions), std::move(op.bound_defaults),
 	                                            std::move(op.bound_constraints), op.estimated_cardinality,

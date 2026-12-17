@@ -1,6 +1,7 @@
 #include "duckdb/branch/branch_functions.hpp"
 
 #include "duckdb/branch/branch_manager.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -407,6 +408,8 @@ void BranchFunctions::RegisterFunctions(BuiltinFunctions &set) {
 	branch_log_set.AddFunction(TableFunction({}, BranchLogFunction, BranchLogBind, BranchLogInit));
 	branch_log_set.AddFunction(TableFunction({LogicalType::VARCHAR}, BranchLogFunction, BranchLogBind, BranchLogInit));
 	set.AddFunction(branch_log_set);
+
+	PgOverlayManager::RegisterFunctions(set);
 }
 
 } // namespace duckdb

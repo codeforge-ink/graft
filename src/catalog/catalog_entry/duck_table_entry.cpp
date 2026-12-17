@@ -1,4 +1,5 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/transaction/commit_state.hpp"
 
@@ -1550,6 +1551,9 @@ DataTable &DuckTableEntry::GetStorage() {
 }
 
 TableFunction DuckTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
+	if (PgOverlayHelpers::IsLivePgOverlay(*this)) {
+		return PgOverlayHelpers::GetScanFunction(*this, bind_data);
+	}
 	bind_data = make_uniq<TableScanBindData>(*this);
 	return TableScanFunction::GetFunction();
 }
