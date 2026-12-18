@@ -1,3 +1,5 @@
+include_directories(../../third_party/utf8proc/include)
+
 add_executable(graft graft_main.cpp)
 
 target_link_libraries(graft duckdb_static ${DUCKDB_EXTRA_LINK_FLAGS})
