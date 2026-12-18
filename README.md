@@ -1,51 +1,231 @@
-<div align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="logo/DuckDB_Logo-horizontal.svg">
-    <source media="(prefers-color-scheme: dark)" srcset="logo/DuckDB_Logo-horizontal-dark-mode.svg">
-    <img alt="DuckDB logo" src="logo/DuckDB_Logo-horizontal.svg" height="100">
-  </picture>
-</div>
-<br>
+# Graft — Git-Style Branches Grafted Onto Any Running PostgreSQL
 
-<p align="center">
-  <a href="https://github.com/duckdb/duckdb/actions"><img src="https://github.com/duckdb/duckdb/actions/workflows/Main.yml/badge.svg?branch=main" alt="Github Actions Badge"></a>
-  <a href="https://discord.gg/tcvwpjfnZx"><img src="https://shields.io/discord/909674491309850675" alt="discord" /></a>
-  <a href="https://github.com/duckdb/duckdb/releases/"><img src="https://img.shields.io/github/v/release/duckdb/duckdb?color=brightgreen&display_name=tag&logo=duckdb&logoColor=white" alt="Latest Release"></a>
-</p>
+> **Zero migration. Zero PostgreSQL plugins. Zero writes to production.**  
+> Point Graft at any live PostgreSQL database (RDS, Aurora, Supabase, Neon, or self-hosted) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, fast delta `DIFF`, LCA 3-way `MERGE`, OCC-guarded `EXPORT PATCH` / `PUSH`, and a drop-in PG Wire v3 proxy** for `psql`, `psycopg`, DBeaver, and AI Agents.
 
-## DuckDB
+Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
 
-DuckDB is a high-performance analytical database system. It is designed to be fast, reliable, portable, and easy to use. DuckDB provides a rich SQL dialect with support far beyond basic SQL. DuckDB supports arbitrary and nested correlated subqueries, window functions, collations, complex types (arrays, structs, maps), and [several extensions designed to make SQL easier to use](https://duckdb.org/docs/current/sql/dialect/friendly_sql.html).
+---
 
-DuckDB is available as a [standalone CLI application](https://duckdb.org/docs/current/clients/cli/overview) and has clients for [Python](https://duckdb.org/docs/current/clients/python/overview), [R](https://duckdb.org/docs/current/clients/r), [Java](https://duckdb.org/docs/current/clients/java), [Wasm](https://duckdb.org/docs/current/clients/wasm/overview), etc., with deep integrations with packages such as [pandas](https://duckdb.org/docs/guides/python/sql_on_pandas) and [dplyr](https://duckdb.org/docs/current/clients/r#duckplyr-dplyr-api).
+## Why Graft?
 
-For more information on using DuckDB, please refer to the [DuckDB documentation](https://duckdb.org/docs/current/).
+| Problem | Traditional Approach | With **Graft** |
+| :--- | :--- | :--- |
+| **AI Coding / Data Agent sandbox** | Give agent a read-only replica (can't test writes) or a slow `pg_dump` clone | Give agent a live CoW branch in **~5 ms**; agent runs full `INSERT`/`UPDATE`/`DELETE`/`ALTER` with **0 writes to PG** |
+| **Schema & data migration dry-runs** | Clone tens of GBs to staging before testing | `MOUNT PG` copies **0 rows**; test DDL + DML on a branch, inspect `DIFF`, then `EXPORT PATCH` |
+| **Data PR workflow** | Ad-hoc SQL scripts run directly on production | `CREATE BRANCH` → `DIFF` → `MERGE BRANCH` (3-way LCA) → OCC-checked `PUSH BRANCH TO PG` |
+| **Offline / high-speed analytics** | Hammer production PG with repeated `GROUP BY` scans | `FREEZE TABLE` snapshots hot tables locally into DuckDB columnar CoW storage (**~40x faster**) |
 
-## Installation
+---
 
-If you want to install DuckDB, please see [our installation page](https://duckdb.org/docs/installation/) for instructions.
+## Architecture
 
-## Data Import
+```mermaid
+flowchart TD
+    subgraph Frontends["Drop-in Frontends"]
+        CLI["graft CLI (ClickHouse-style PrettyCompact REPL)"]
+        PGWire["graft serve (PG Wire v3 Proxy: psql / psycopg / DBeaver)"]
+        MCP["tools/graft/mcp_server.py (AI Agent MCP Sandbox)"]
+    end
 
-For CSV files and Parquet files, data import is as simple as referencing the file in the FROM clause:
+    subgraph SQL["First-Class Branch SQL (DuckDB 2.0 PEG Parser)"]
+        PEG["MOUNT PG / CREATE|USE|DROP|COMMIT|MERGE|PUSH BRANCH / DIFF / EXPORT PATCH / FREEZE TABLE / AT (BRANCH => ...)"]
+    end
 
-```sql
-SELECT * FROM 'myfile.csv';
-SELECT * FROM 'myfile.parquet';
+    subgraph Overlay["PG Overlay Engine (src/branch/pg_overlay/)"]
+        Scan["Merge-on-Read Scan (WHERE & Projection Pushdown to PG)"]
+        DML["DML Interceptor (Zero writes to PG -> __pgbranch.__delta_<T>)"]
+        DiffMerge["Fast O(|Delta|) DIFF, LCA 3-Way MERGE, OCC PATCH & Atomic PUSH"]
+    end
+
+    subgraph Kernel["Single-File CoW Branching Kernel (src/branch/ + Storage)"]
+        DAG["BranchSuperblock + Commit DAG (2-parent merges) + Snapshot Catalogs"]
+        Blocks["Immutable Sealed MetadataBlocks + Mark-and-Sweep GC (VACUUM BRANCHES)"]
+    end
+
+    PG[("Any Running PostgreSQL (RDS / Aurora / Supabase / Self-Hosted)")]
+
+    CLI --> PEG
+    PGWire --> PEG
+    MCP --> CLI
+    PEG --> Scan & DML & DiffMerge
+    Scan -->|"Read-only SELECT (pushdown)"| PG
+    DiffMerge -.->|"Explicit PUSH (single TX + SHA-256 OCC)"| PG
+    DML & DiffMerge --> DAG --> Blocks
 ```
 
-Refer to our [Data Import](https://duckdb.org/docs/current/data/overview) section for more information.
+---
+
+## 30-Second Quickstart
+
+### 1. Interactive CLI
+
+```bash
+graft --pg "postgres://readonly:pass@127.0.0.1:5432/demo" --store demo.graft
+```
+
+```sql
+Graft v0.1 — Mounted postgres://readonly@127.0.0.1:5432/demo?schema=public (3 tables, 0 rows copied)
+
+graft [main]> CREATE BRANCH exp_pricing;
+graft [main]> USE BRANCH exp_pricing;
+
+-- Arbitrary DML & DDL: isolated in local CoW delta, ZERO writes to PostgreSQL!
+graft [exp_pricing]> UPDATE products SET price = 99.0 WHERE id = 1;
+graft [exp_pricing]> DELETE FROM products WHERE id = 6;
+graft [exp_pricing]> INSERT INTO products VALUES (7, 'Standing Desk', 'office', 499.0, 15);
+graft [exp_pricing]> ALTER TABLE products ADD COLUMN discount DOUBLE DEFAULT 0.1;
+graft [exp_pricing]> COMMIT BRANCH 'pricing experiment';
+
+graft [exp_pricing]> SELECT id, name, price, discount FROM products ORDER BY id;
+    ┌─id─┬─name───────────────────────┬─price─┬─discount─┐
+ 1. │  1 │ Mechanical Keyboard        │  99.0 │      0.1 │
+ 2. │  2 │ Noise-Canceling Headphones │ 249.0 │      0.1 │
+ 3. │  3 │ USB-C Dock                 │  89.0 │      0.1 │
+ 4. │  4 │ Ergonomic Mouse            │  69.0 │      0.1 │
+ 5. │  5 │ 4K Monitor                 │ 399.0 │      0.1 │
+ 6. │  7 │ Standing Desk              │ 499.0 │      0.1 │
+    └────┴────────────────────────────┴───────┴──────────┘
+6 rows in set. Elapsed: 0.014 sec.
+
+-- Instant delta-only DIFF (0 queries to PostgreSQL)
+graft [exp_pricing]> SELECT table_name, diff_type, pk_key, from_row, to_row
+                     FROM DIFF('main', 'exp_pricing', 'products') ORDER BY pk_key;
+
+-- Cross-branch time-travel JOIN
+graft [exp_pricing]> SELECT e.id, m.price AS old_price, e.price AS new_price
+                     FROM products e
+                     JOIN products m AT (BRANCH => 'main') ON e.id = m.id
+                     WHERE e.price <> m.price;
+
+-- Export auditable, OCC-guarded PostgreSQL SQL patch
+graft [exp_pricing]> EXPORT PATCH FROM main TO exp_pricing TABLE products;
+
+-- Or atomically push to PostgreSQL with SHA-256 optimistic concurrency control
+graft [exp_pricing]> PUSH BRANCH exp_pricing TO PG USING 'postgres://writer:pass@127.0.0.1:5432/demo';
+```
+
+### 2. Drop-In PostgreSQL Wire v3 Proxy (`graft serve`)
+
+Connect **`psql`**, **Python `psycopg`**, **DBeaver**, or **DataGrip** simply by changing the port to `5433`:
+
+```bash
+graft serve --pg "postgres://readonly:pass@127.0.0.1:5432/demo" \
+            --store demo.graft \
+            --listen 127.0.0.1:5433
+```
+
+**With `psql` (pin each session to its own branch via startup options):**
+```bash
+psql "postgres://postgres@127.0.0.1:5433/demo?options=-c%20branch%3Dmain"
+psql "postgres://postgres@127.0.0.1:5433/demo?options=-c%20branch%3Dexp_pricing"
+```
+
+**With Python `psycopg` v3 (supports Simple + Binary Parameterized Extended Queries):**
+```python
+import psycopg
+
+with psycopg.connect(
+    "postgres://postgres@127.0.0.1:5433/demo",
+    options="-c branch=exp_pricing",
+    autocommit=True,
+) as conn:
+    conn.execute("UPDATE products SET price = %s WHERE id = %s", (79.0, 1))
+    diffs = conn.execute("SELECT diff_type, pk_key FROM DIFF('main', 'exp_pricing', 'products')").fetchall()
+    print(diffs)
+```
+
+### 3. AI Agent MCP Sandbox (`tools/graft/mcp_server.py`)
+
+Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_branch`, `graft_query`, `graft_diff`, `graft_export_patch`, and `graft_merge`:
+
+```json
+{
+  "mcpServers": {
+    "graft": {
+      "command": "python",
+      "args": [
+        "tools/graft/mcp_server.py",
+        "--graft", "./build/reldebug/graft",
+        "--pg", "postgres://readonly:pass@127.0.0.1:5432/demo",
+        "--store", "./agent_sandbox.graft"
+      ]
+    }
+  }
+}
+```
+
+---
 
 ## SQL Reference
 
-The documentation contains a [SQL introduction and reference](https://duckdb.org/docs/current/sql/introduction).
+| Category | Syntax | Description |
+| :--- | :--- | :--- |
+| **Mount & Freeze** | `MOUNT PG '<uri>' [SCHEMA '<name>']` | Mount PG schema & primary keys (0 rows copied) |
+| | `SHOW PG TABLES` | List mounted PG overlay tables, PKs, and freeze status |
+| | `FREEZE TABLE <tbl>` | Materialize PG table + branch delta into local CoW columnar storage |
+| **Branching (CoW)** | `CREATE BRANCH <name> [FROM <ref>]` | Create O(1) zero-copy branch |
+| | `USE BRANCH <name>` | Switch active branch |
+| | `SHOW BRANCHES` / `SHOW BRANCH LOG [<ref>]` | Inspect branches and Commit DAG history |
+| | `COMMIT BRANCH ['<message>']` | Seal an immutable CoW commit |
+| | `RESET BRANCH <name> TO COMMIT <id>` | Rewind branch pointer to an earlier commit |
+| | `DROP BRANCH <name>` / `VACUUM BRANCHES` | Delete branch and reclaim orphan blocks via Mark-and-Sweep GC |
+| **Time Travel** | `SELECT ... FROM <tbl> [alias] AT (BRANCH => '<ref>')` | Query any branch or commit (`AT (COMMIT => <id>)`) in the same SQL |
+| **Diff & 3-Way Merge** | `SELECT * FROM DIFF('<from>', '<to>' [, '<tbl>'])` | Fast delta-only row diff (`ADDED` / `MODIFIED` / `DELETED`) |
+| | `MERGE BRANCH <src> [WITH STRATEGY '<abort\|ours\|theirs>']` | LCA-based PK 3-way merge with 2-parent merge commit |
+| | `SELECT * FROM merge_conflicts()` | Inspect unresolved conflicts from the last `MERGE BRANCH` |
+| **Safe Write-Back** | `EXPORT PATCH FROM <base> TO <target> [TABLE '<tbl>']` | Generate idempotent, OCC-guarded PostgreSQL SQL patch |
+| | `PUSH BRANCH <ref> TO PG [USING '<uri>'] [TABLE '<tbl>']` | Single-TX atomic push with live SHA-256 OCC hash check & auto-rollback |
 
-## Development
+---
 
-For development, DuckDB requires [CMake](https://cmake.org), Python 3 and a `C++17` compliant compiler. In the root directory, run `make` to compile the sources. For development, use `make debug` to build a non-optimized debug version. You should run `make unit` and `make allunit` to verify that your version works properly after making changes. To test performance, you can run `BUILD_BENCHMARK=1 BUILD_TPCH=1 make` and then perform several standard benchmarks from the root directory by executing `./build/release/benchmark/benchmark_runner`. The details of benchmarks are in our [Benchmark Guide](benchmark/README.md).
+## Benchmarks
 
-Please also refer to our [Build Guide](https://duckdb.org/docs/current/dev/building/overview) and [Contribution Guide](CONTRIBUTING.md).
+Measured locally on Windows 11 (MSVC 19.44 `reldebug`) against a live **PostgreSQL 17.5** instance with a **50,000-row** table (`scripts/graft/benchmark_graft.py`):
 
-## Support
+| Operation | Result | Notes |
+| :--- | ---: | :--- |
+| `MOUNT PG` (50,000-row PG table) | **205.8 ms** | **0 rows copied** (`780 KB` store file) |
+| `CREATE BRANCH` (avg / median of 20) | **5.66 ms / 5.37 ms** | Includes durable CoW superblock checkpoint |
+| `USE BRANCH` switch (avg of 10) | **5.22 ms** | Instant catalog & metadata pointer reload |
+| `DIFF('main', 'exp_10')` (100 changed rows / 50K) | **6.12 ms** | **0 queries sent to PostgreSQL** |
+| Live PG Overlay `GROUP BY` (50K rows) | **220.7 ms** | Streamed via PG Wire v3 + local delta merge |
+| `FREEZE TABLE` (50K rows) | **207.5 ms** | One-time snapshot to DuckDB columnar CoW |
+| Frozen DuckDB `GROUP BY` (50K rows) | **5.57 ms** | **39.7x faster** & works 100% offline |
 
-See the [Support Options](https://ducklabs.com/support/) page and the dedicated [`endoflife.date`](https://endoflife.date/duckdb) page.
+---
+
+## Building & Testing
+
+```bash
+# Configure & build graft CLI + unittest (Ninja + CMake presets)
+cmake --preset reldebug
+cmake --build build/reldebug --target graft unittest
+
+# Run all Graft C++ test suites (M1 CoW kernel, M2 PG Overlay, M3 Diff/Merge/Push, M4 PG Wire Server)
+./build/reldebug/test/unittest "test/sql/branch/*"
+./build/reldebug/test/unittest "[pg_overlay]"
+./build/reldebug/test/unittest "[pg_diff_merge_push]"
+./build/reldebug/test/unittest "[graft_pg_server]"
+
+# Run live PostgreSQL 17 + psycopg v3 + psql + MCP integration test
+python scripts/graft/test_psycopg_integration.py
+
+# Run 50K-row benchmark suite
+python scripts/graft/benchmark_graft.py
+```
+
+---
+
+## Roadmap
+
+- **v0.1 (Current)**: Single-file CoW branching kernel, zero-dependency PG Wire v3 client & proxy server, PK-anchored PG Overlay, `DIFF`, LCA 3-way `MERGE`, OCC `EXPORT PATCH` / `PUSH`, `FREEZE TABLE`, ClickHouse-style CLI, and AI Agent MCP server.
+- **v0.2**: PG Logical Replication CDC (`pgoutput`) for live-frozen synchronization, logical key declarations (`SET KEY`) for keyless tables, extended `pg_catalog` reflection for GUI clients (DBeaver/DataGrip/pgAdmin).
+- **v0.3**: Remote branch push/pull over S3/object storage & multi-engine adapters (MySQL, Iceberg, Parquet).
+
+---
+
+## License & Attribution
+
+Graft is built on top of [DuckDB 2.0 LTS (`v2.0-cyanoptera`)](https://github.com/duckdb/duckdb) and is released under the [MIT License](LICENSE).
+
