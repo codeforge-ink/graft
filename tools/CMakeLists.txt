@@ -1,5 +1,6 @@
 if(NOT SUN AND BUILD_SHELL)
   add_subdirectory(shell)
+  add_subdirectory(graft)
 endif()
 
 if(BUILD_SHELL)
