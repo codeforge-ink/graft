@@ -45,6 +45,11 @@ struct BoundPortal {
 	string stmt_name;
 	vector<string> params;
 	vector<bool> param_is_null;
+	bool described = false;
+	bool had_error = false;
+	bool has_rows = false;
+	string resolved_sql;
+	unique_ptr<QueryResult> cached_result;
 };
 
 static void SendParameterStatus(PgSocket &client, const string &key, const string &val) {
@@ -146,10 +151,15 @@ static string InferCommandTag(const string &sql, idx_t row_count) {
 	return "SELECT " + to_string(row_count);
 }
 
-static string SubstituteDollarParams(const string &sql, const vector<string> &params, const vector<bool> &is_null) {
+static string SubstituteDollarParams(const string &sql, const vector<string> &params, const vector<bool> &is_null,
+                                     const vector<uint32_t> &param_oids) {
 	if (params.empty()) {
 		return sql;
 	}
+	auto is_numeric_oid = [](uint32_t oid) {
+		return oid == PgOid::INT2 || oid == PgOid::INT4 || oid == PgOid::INT8 || oid == PgOid::FLOAT4 ||
+		       oid == PgOid::FLOAT8 || oid == PgOid::NUMERIC || oid == PgOid::OID;
+	};
 	string out;
 	out.reserve(sql.size() + 32);
 	bool in_single_quote = false;
@@ -168,10 +178,16 @@ static string SubstituteDollarParams(const string &sql, const vector<string> &pa
 				j++;
 			}
 			if (idx_val >= 1 && idx_val <= params.size()) {
-				if (is_null[idx_val - 1]) {
+				idx_t pidx = idx_val - 1;
+				if (is_null[pidx]) {
 					out += "NULL";
+				} else if (pidx < param_oids.size() && is_numeric_oid(param_oids[pidx])) {
+					out += params[pidx];
+				} else if (pidx < param_oids.size() && param_oids[pidx] == PgOid::BOOL) {
+					auto lower = StringUtil::Lower(params[pidx]);
+					out += (lower == "t" || lower == "true" || lower == "1") ? "TRUE" : "FALSE";
 				} else {
-					out += "'" + StringUtil::Replace(params[idx_val - 1], "'", "''") + "'";
+					out += "'" + StringUtil::Replace(params[pidx], "'", "''") + "'";
 				}
 				i = j - 1;
 				continue;
@@ -202,6 +218,20 @@ static string ExtractBranchFromOptions(const string &options) {
 	return "";
 }
 
+static void SendSingleStringRow(PgSocket &client, const string &col_name, const string &val, bool send_row_desc) {
+	if (send_row_desc) {
+		vector<Identifier> names {Identifier(col_name)};
+		vector<LogicalType> types {LogicalType::VARCHAR};
+		SendRowDescription(client, names, types);
+	}
+	vector<uint8_t> row;
+	PgWireCodec::WriteInt16(row, 1);
+	PgWireCodec::WriteInt32(row, NumericCast<int32_t>(val.size()));
+	PgWireCodec::WriteBytes(row, val.data(), val.size());
+	client.SendPgMessage('D', row);
+	SendCommandComplete(client, "SELECT 1");
+}
+
 static bool TryHandleClientCompatQuery(PgSocket &client, const string &sql, bool send_row_desc) {
 	auto trimmed = sql;
 	StringUtil::Trim(trimmed);
@@ -215,66 +245,55 @@ static bool TryHandleClientCompatQuery(PgSocket &client, const string &sql, bool
 	}
 	auto upper = StringUtil::Upper(trimmed);
 
-	// Ignore harmless PG client session SET commands (e.g. SET extra_float_digits = 3, SET application_name = 'psql').
-	if (StringUtil::StartsWith(upper, "SET ") &&
-	    (StringUtil::Contains(upper, "EXTRA_FLOAT_DIGITS") || StringUtil::Contains(upper, "APPLICATION_NAME") ||
-	     StringUtil::Contains(upper, "CLIENT_ENCODING") || StringUtil::Contains(upper, "DATESTYLE") ||
-	     StringUtil::Contains(upper, "TIME ZONE") || StringUtil::Contains(upper, "TIMEZONE") ||
-	     StringUtil::Contains(upper, "SEARCH_PATH") || StringUtil::Contains(upper, "STATEMENT_TIMEOUT") ||
-	     StringUtil::Contains(upper, "STANDARD_CONFORMING_STRINGS"))) {
-		SendCommandComplete(client, "SET");
+	// Ignore harmless PG client session SET / DISCARD / DEALLOCATE commands.
+	if (upper == "DISCARD ALL" || upper == "DEALLOCATE ALL" ||
+	    (StringUtil::StartsWith(upper, "SET ") &&
+	     (StringUtil::Contains(upper, "EXTRA_FLOAT_DIGITS") || StringUtil::Contains(upper, "APPLICATION_NAME") ||
+	      StringUtil::Contains(upper, "CLIENT_ENCODING") || StringUtil::Contains(upper, "DATESTYLE") ||
+	      StringUtil::Contains(upper, "TIME ZONE") || StringUtil::Contains(upper, "TIMEZONE") ||
+	      StringUtil::Contains(upper, "SEARCH_PATH") || StringUtil::Contains(upper, "STATEMENT_TIMEOUT") ||
+	      StringUtil::Contains(upper, "CLIENT_MIN_MESSAGES") ||
+	      StringUtil::Contains(upper, "STANDARD_CONFORMING_STRINGS")))) {
+		SendCommandComplete(client, StringUtil::StartsWith(upper, "SET ") ? "SET" : upper);
 		return true;
 	}
 
 	if (upper == "SELECT VERSION()") {
-		vector<Identifier> names {Identifier("version")};
-		vector<LogicalType> types {LogicalType::VARCHAR};
-		if (send_row_desc) {
-			SendRowDescription(client, names, types);
-		}
-		string ver = "PostgreSQL 16.0 (Graft 0.1 on DuckDB 2.0)";
-		vector<uint8_t> row;
-		PgWireCodec::WriteInt16(row, 1);
-		PgWireCodec::WriteInt32(row, NumericCast<int32_t>(ver.size()));
-		PgWireCodec::WriteBytes(row, ver.data(), ver.size());
-		client.SendPgMessage('D', row);
-		SendCommandComplete(client, "SELECT 1");
+		SendSingleStringRow(client, "version", "PostgreSQL 16.0 (Graft 0.1 on DuckDB 2.0)", send_row_desc);
 		return true;
 	}
-
 	if (upper == "SHOW TRANSACTION ISOLATION LEVEL" || upper == "SHOW TRANSACTION_ISOLATION") {
-		vector<Identifier> names {Identifier("transaction_isolation")};
-		vector<LogicalType> types {LogicalType::VARCHAR};
-		if (send_row_desc) {
-			SendRowDescription(client, names, types);
-		}
-		string iso = "read committed";
-		vector<uint8_t> row;
-		PgWireCodec::WriteInt16(row, 1);
-		PgWireCodec::WriteInt32(row, NumericCast<int32_t>(iso.size()));
-		PgWireCodec::WriteBytes(row, iso.data(), iso.size());
-		client.SendPgMessage('D', row);
-		SendCommandComplete(client, "SELECT 1");
+		SendSingleStringRow(client, "transaction_isolation", "read committed", send_row_desc);
 		return true;
 	}
-
 	if (upper == "SHOW SERVER_VERSION_NUM") {
-		vector<Identifier> names {Identifier("server_version_num")};
-		vector<LogicalType> types {LogicalType::VARCHAR};
-		if (send_row_desc) {
-			SendRowDescription(client, names, types);
-		}
-		string vnum = "160000";
-		vector<uint8_t> row;
-		PgWireCodec::WriteInt16(row, 1);
-		PgWireCodec::WriteInt32(row, NumericCast<int32_t>(vnum.size()));
-		PgWireCodec::WriteBytes(row, vnum.data(), vnum.size());
-		client.SendPgMessage('D', row);
-		SendCommandComplete(client, "SELECT 1");
+		SendSingleStringRow(client, "server_version_num", "160000", send_row_desc);
+		return true;
+	}
+	if (upper == "SHOW SERVER_VERSION") {
+		SendSingleStringRow(client, "server_version", "16.0 (Graft 0.1)", send_row_desc);
+		return true;
+	}
+	if (upper == "SHOW STANDARD_CONFORMING_STRINGS") {
+		SendSingleStringRow(client, "standard_conforming_strings", "on", send_row_desc);
+		return true;
+	}
+	if (upper == "SHOW SEARCH_PATH") {
+		SendSingleStringRow(client, "search_path", "\"$user\", public", send_row_desc);
 		return true;
 	}
 
 	return false;
+}
+
+static string MaybeRewritePsqlCatalogQuery(const string &sql) {
+	// Support psql '\dt' relation listing against Graft's tables.
+	if (StringUtil::Contains(sql, "pg_catalog.pg_class") && StringUtil::Contains(sql, "pg_catalog.pg_namespace") &&
+	    StringUtil::Contains(sql, "relkind") && StringUtil::Contains(sql, "'r'")) {
+		return "SELECT 'public' AS \"Schema\", table_name AS \"Name\", 'table' AS \"Type\", 'postgres' AS \"Owner\" "
+		       "FROM duckdb_tables() WHERE schema_name = 'main' ORDER BY table_name;";
+	}
+	return sql;
 }
 
 static string GetCurrentActiveBranchName(Connection &con) {
@@ -497,17 +516,21 @@ void GraftPgWireServer::HandleClient(PgSocket client, uint32_t session_id) {
 
 		Connection con(db);
 		string session_branch = requested_branch;
-		if (!session_branch.empty() && session_branch != "main") {
+		{
 			lock_guard<mutex> guard(exec_lock);
-			auto sw = con.Query("USE BRANCH " + PgWireCodec::QuotePgIdent(session_branch) + ";");
-			if (sw->HasError()) {
-				SendErrorResponse(client,
-				                  "Failed to select startup branch '" + session_branch + "': " + sw->GetError());
-				return;
+			string cur_branch = GetCurrentActiveBranchName(con);
+			if (!session_branch.empty()) {
+				if (cur_branch != session_branch) {
+					auto sw = con.Query("USE BRANCH " + PgWireCodec::QuotePgIdent(session_branch) + ";");
+					if (sw->HasError()) {
+						SendErrorResponse(client, "Failed to select startup branch '" + session_branch +
+						                              "': " + sw->GetError());
+						return;
+					}
+				}
+			} else {
+				session_branch = cur_branch;
 			}
-		} else {
-			lock_guard<mutex> guard(exec_lock);
-			session_branch = GetCurrentActiveBranchName(con);
 		}
 
 		SendReadyForQuery(client, 'I');
@@ -515,39 +538,8 @@ void GraftPgWireServer::HandleClient(PgSocket client, uint32_t session_id) {
 		unordered_map<string, ParsedPreparedStmt> prepared_stmts;
 		unordered_map<string, BoundPortal> portals;
 
-		auto execute_sql_for_session = [&](const string &raw_sql, bool emit_row_desc) -> bool {
-			if (TryHandleClientCompatQuery(client, raw_sql, emit_row_desc)) {
-				return true;
-			}
-			lock_guard<mutex> guard(exec_lock);
-			// Ensure the shared storage engine is pointed at this session's bound branch.
-			if (con.context->transaction.IsAutoCommit()) {
-				string cur_branch = GetCurrentActiveBranchName(con);
-				if (!session_branch.empty() && cur_branch != session_branch) {
-					auto sw = con.Query("USE BRANCH " + PgWireCodec::QuotePgIdent(session_branch) + ";");
-					if (sw->HasError()) {
-						SendErrorResponse(client, sw->GetError());
-						return false;
-					}
-				}
-			}
-
-			if (config.verbose) {
-				std::cout << "[graft session=" << session_id << " branch=" << session_branch << "] " << raw_sql
-				          << std::endl;
-			}
-
-			auto res = con.Query(raw_sql);
-			if (res->HasError()) {
-				SendErrorResponse(client, res->GetError());
-				return false;
-			}
-
-			// Update session_branch if the user ran USE BRANCH <other>.
-			session_branch = GetCurrentActiveBranchName(con);
-
-			// Emit RowDescription + DataRows if query produced columns (SELECT, SHOW, DIFF, MERGE, EXPORT PATCH, etc.).
-			auto trimmed = raw_sql;
+		auto is_row_producing_result = [](const string &sql, QueryResult &qr) -> bool {
+			auto trimmed = sql;
 			StringUtil::Trim(trimmed);
 			auto upper = StringUtil::Upper(trimmed);
 			bool is_tx_or_ddl = StringUtil::StartsWith(upper, "BEGIN") || StringUtil::StartsWith(upper, "COMMIT;") ||
@@ -555,27 +547,70 @@ void GraftPgWireServer::HandleClient(PgSocket client, uint32_t session_id) {
 			                    StringUtil::StartsWith(upper, "CREATE TABLE") ||
 			                    StringUtil::StartsWith(upper, "ALTER TABLE") ||
 			                    StringUtil::StartsWith(upper, "DROP TABLE");
+			return !is_tx_or_ddl && qr.ColumnCount() > 0 && !StringUtil::StartsWith(upper, "INSERT") &&
+			       !StringUtil::StartsWith(upper, "UPDATE") && !StringUtil::StartsWith(upper, "DELETE");
+		};
 
-			if (!is_tx_or_ddl && res->ColumnCount() > 0 && !StringUtil::StartsWith(upper, "INSERT") &&
-			    !StringUtil::StartsWith(upper, "UPDATE") && !StringUtil::StartsWith(upper, "DELETE")) {
-				if (emit_row_desc) {
-					SendRowDescription(client, res->GetNames(), res->GetTypes());
-				}
-				SendDataRows(client, *res);
-				SendCommandComplete(client, InferCommandTag(raw_sql, res->RowCount()));
-			} else {
-				idx_t affected = 0;
-				if ((StringUtil::StartsWith(upper, "INSERT") || StringUtil::StartsWith(upper, "UPDATE") ||
-				     StringUtil::StartsWith(upper, "DELETE")) &&
-				    res->RowCount() > 0 && res->ColumnCount() > 0) {
-					auto v = res->Collection().GetValue(0, 0);
-					if (!v.IsNull()) {
-						affected = NumericCast<idx_t>(v.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>());
+		auto run_query_for_session = [&](const string &raw_sql) -> unique_ptr<QueryResult> {
+			lock_guard<mutex> guard(exec_lock);
+			if (con.context->transaction.IsAutoCommit()) {
+				string cur_branch = GetCurrentActiveBranchName(con);
+				if (!session_branch.empty() && cur_branch != session_branch) {
+					auto sw = con.Query("USE BRANCH " + PgWireCodec::QuotePgIdent(session_branch) + ";");
+					if (sw->HasError()) {
+						return sw;
 					}
 				}
-				SendCommandComplete(client, InferCommandTag(raw_sql, affected));
+			}
+			string effective_sql = MaybeRewritePsqlCatalogQuery(raw_sql);
+			if (config.verbose) {
+				std::cout << "[graft session=" << session_id << " branch=" << session_branch << "] " << effective_sql
+				          << std::endl;
+			}
+			auto res = con.Query(effective_sql);
+			if (!res->HasError()) {
+				session_branch = GetCurrentActiveBranchName(con);
+			}
+			return res;
+		};
+
+		auto emit_query_result = [&](const string &raw_sql, QueryResult &res, bool emit_row_desc) -> bool {
+			for (QueryResult *cur = &res; cur != nullptr; cur = cur->next.get()) {
+				if (cur->HasError()) {
+					SendErrorResponse(client, cur->GetError());
+					return false;
+				}
+				if (is_row_producing_result(raw_sql, *cur)) {
+					if (emit_row_desc) {
+						SendRowDescription(client, cur->GetNames(), cur->GetTypes());
+					}
+					SendDataRows(client, *cur);
+					SendCommandComplete(client, InferCommandTag(raw_sql, cur->RowCount()));
+				} else {
+					auto trimmed = raw_sql;
+					StringUtil::Trim(trimmed);
+					auto upper = StringUtil::Upper(trimmed);
+					idx_t affected = 0;
+					if ((StringUtil::StartsWith(upper, "INSERT") || StringUtil::StartsWith(upper, "UPDATE") ||
+					     StringUtil::StartsWith(upper, "DELETE")) &&
+					    cur->RowCount() > 0 && cur->ColumnCount() > 0) {
+						auto v = cur->Collection().GetValue(0, 0);
+						if (!v.IsNull()) {
+							affected = NumericCast<idx_t>(v.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>());
+						}
+					}
+					SendCommandComplete(client, InferCommandTag(raw_sql, affected));
+				}
 			}
 			return true;
+		};
+
+		auto execute_sql_for_session = [&](const string &raw_sql, bool emit_row_desc) -> bool {
+			if (TryHandleClientCompatQuery(client, raw_sql, emit_row_desc)) {
+				return true;
+			}
+			auto res = run_query_for_session(raw_sql);
+			return emit_query_result(raw_sql, *res, emit_row_desc);
 		};
 
 		// 2. Main protocol message loop (Simple Query + Extended Query).
@@ -614,20 +649,70 @@ void GraftPgWireServer::HandleClient(PgSocket client, uint32_t session_id) {
 				BoundPortal bp;
 				bp.name = PgWireCodec::ReadCString(msg.payload, pos);
 				bp.stmt_name = PgWireCodec::ReadCString(msg.payload, pos);
+				auto sit = prepared_stmts.find(bp.stmt_name);
+
 				int16_t pfmt_cnt = PgWireCodec::ReadInt16(msg.payload, pos);
+				vector<int16_t> pfmts;
+				pfmts.reserve(static_cast<idx_t>(MaxValue<int16_t>(0, pfmt_cnt)));
 				for (int16_t i = 0; i < pfmt_cnt; i++) {
-					PgWireCodec::ReadInt16(msg.payload, pos);
+					pfmts.push_back(PgWireCodec::ReadInt16(msg.payload, pos));
 				}
+
 				int16_t pval_cnt = PgWireCodec::ReadInt16(msg.payload, pos);
 				for (int16_t i = 0; i < pval_cnt; i++) {
 					int32_t plen = PgWireCodec::ReadInt32(msg.payload, pos);
 					if (plen < 0) {
 						bp.params.emplace_back("");
 						bp.param_is_null.push_back(true);
-					} else {
-						bp.params.push_back(PgWireCodec::ReadBytesAsString(msg.payload, pos, static_cast<idx_t>(plen)));
-						bp.param_is_null.push_back(false);
+						continue;
 					}
+					bool is_binary = false;
+					if (pfmts.size() == 1) {
+						is_binary = (pfmts[0] == 1);
+					} else if (static_cast<idx_t>(i) < pfmts.size()) {
+						is_binary = (pfmts[static_cast<idx_t>(i)] == 1);
+					}
+					uint32_t oid = 0;
+					if (sit != prepared_stmts.end() && static_cast<idx_t>(i) < sit->second.param_oids.size()) {
+						oid = sit->second.param_oids[static_cast<idx_t>(i)];
+					}
+					string raw = PgWireCodec::ReadBytesAsString(msg.payload, pos, static_cast<idx_t>(plen));
+					if (is_binary) {
+						const auto *b = reinterpret_cast<const uint8_t *>(raw.data());
+						if (oid == PgOid::BOOL && plen == 1) {
+							bp.params.push_back(b[0] ? "true" : "false");
+						} else if (plen == 2 && (oid == PgOid::INT2 || oid == 0)) {
+							int16_t v = static_cast<int16_t>((uint16_t(b[0]) << 8) | uint16_t(b[1]));
+							bp.params.push_back(to_string(v));
+						} else if (plen == 4 && oid == PgOid::FLOAT4) {
+							uint32_t u = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) |
+							             uint32_t(b[3]);
+							float fv = 0.0f;
+							memcpy(&fv, &u, sizeof(fv));
+							bp.params.push_back(Value::FLOAT(fv).ToString());
+						} else if (plen == 4 && (oid == PgOid::INT4 || oid == PgOid::OID || oid == 0)) {
+							uint32_t u = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) |
+							             uint32_t(b[3]);
+							bp.params.push_back(to_string(static_cast<int32_t>(u)));
+						} else if (plen == 8 && oid == PgOid::FLOAT8) {
+							uint64_t u = (uint64_t(b[0]) << 56) | (uint64_t(b[1]) << 48) | (uint64_t(b[2]) << 40) |
+							             (uint64_t(b[3]) << 32) | (uint64_t(b[4]) << 24) | (uint64_t(b[5]) << 16) |
+							             (uint64_t(b[6]) << 8) | uint64_t(b[7]);
+							double dv = 0.0;
+							memcpy(&dv, &u, sizeof(dv));
+							bp.params.push_back(Value::DOUBLE(dv).ToString());
+						} else if (plen == 8 && (oid == PgOid::INT8 || oid == 0)) {
+							uint64_t u = (uint64_t(b[0]) << 56) | (uint64_t(b[1]) << 48) | (uint64_t(b[2]) << 40) |
+							             (uint64_t(b[3]) << 32) | (uint64_t(b[4]) << 24) | (uint64_t(b[5]) << 16) |
+							             (uint64_t(b[6]) << 8) | uint64_t(b[7]);
+							bp.params.push_back(to_string(static_cast<int64_t>(u)));
+						} else {
+							bp.params.push_back(std::move(raw));
+						}
+					} else {
+						bp.params.push_back(std::move(raw));
+					}
+					bp.param_is_null.push_back(false);
 				}
 				portals[bp.name] = std::move(bp);
 				client.SendPgMessage('2', {}); // BindComplete
@@ -648,9 +733,44 @@ void GraftPgWireServer::HandleClient(PgSocket client, uint32_t session_id) {
 						PgWireCodec::WriteInt16(pd, 0);
 					}
 					client.SendPgMessage('t', pd); // ParameterDescription
-					client.SendPgMessage('n', {}); // NoData (RowDescription sent on Execute)
+					client.SendPgMessage('n', {}); // NoData
 				} else {
-					client.SendPgMessage('n', {});
+					// Portal Describe: evaluate now and emit true RowDescription so psycopg/libpq know columns before
+					// Execute.
+					auto pit = portals.find(name);
+					if (pit == portals.end()) {
+						SendErrorResponse(client, "Unknown portal '" + name + "'");
+					} else {
+						auto &bp = pit->second;
+						auto sit = prepared_stmts.find(bp.stmt_name);
+						if (sit == prepared_stmts.end()) {
+							SendErrorResponse(client, "Unknown prepared statement '" + bp.stmt_name + "'");
+						} else {
+							bp.resolved_sql = SubstituteDollarParams(sit->second.sql, bp.params, bp.param_is_null,
+							                                         sit->second.param_oids);
+							bp.described = true;
+							auto trimmed = bp.resolved_sql;
+							StringUtil::Trim(trimmed);
+							auto upper = StringUtil::Upper(trimmed);
+							if (upper == "SELECT VERSION()" || upper == "SELECT VERSION();") {
+								SendRowDescription(client, {Identifier("version")}, {LogicalType::VARCHAR});
+								bp.has_rows = true;
+							} else {
+								bp.cached_result = run_query_for_session(bp.resolved_sql);
+								if (bp.cached_result->HasError()) {
+									bp.had_error = true;
+									SendErrorResponse(client, bp.cached_result->GetError());
+								} else if (is_row_producing_result(bp.resolved_sql, *bp.cached_result)) {
+									bp.has_rows = true;
+									SendRowDescription(client, bp.cached_result->GetNames(),
+									                   bp.cached_result->GetTypes());
+								} else {
+									bp.has_rows = false;
+									client.SendPgMessage('n', {});
+								}
+							}
+						}
+					}
 				}
 			} else if (msg.type == 'E') {
 				// Execute: portal\0 int32 max_rows
@@ -660,13 +780,24 @@ void GraftPgWireServer::HandleClient(PgSocket client, uint32_t session_id) {
 				if (pit == portals.end()) {
 					SendErrorResponse(client, "Unknown portal '" + portal_name + "'");
 				} else {
-					auto sit = prepared_stmts.find(pit->second.stmt_name);
-					if (sit == prepared_stmts.end()) {
-						SendErrorResponse(client, "Unknown prepared statement '" + pit->second.stmt_name + "'");
+					auto &bp = pit->second;
+					if (bp.described) {
+						if (!bp.had_error) {
+							if (bp.cached_result) {
+								emit_query_result(bp.resolved_sql, *bp.cached_result, false);
+							} else {
+								TryHandleClientCompatQuery(client, bp.resolved_sql, false);
+							}
+						}
 					} else {
-						string resolved =
-						    SubstituteDollarParams(sit->second.sql, pit->second.params, pit->second.param_is_null);
-						execute_sql_for_session(resolved, true);
+						auto sit = prepared_stmts.find(bp.stmt_name);
+						if (sit == prepared_stmts.end()) {
+							SendErrorResponse(client, "Unknown prepared statement '" + bp.stmt_name + "'");
+						} else {
+							string resolved = SubstituteDollarParams(sit->second.sql, bp.params, bp.param_is_null,
+							                                         sit->second.param_oids);
+							execute_sql_for_session(resolved, false);
+						}
 					}
 				}
 			} else if (msg.type == 'C') {

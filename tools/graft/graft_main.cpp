@@ -411,7 +411,7 @@ int main(int argc, char **argv) {
 			std::cout << "Connect with: psql \"postgres://postgres@" << cfg.listen_host << ":" << port << "/demo\""
 			          << std::endl;
 			std::cout << "Select branch on connect: psql \"postgres://postgres@" << cfg.listen_host << ":" << port
-			          << "/demo?options=-c%20branch=main\"" << std::endl;
+			          << "/demo?options=-c%20branch%3Dmain\"" << std::endl;
 			std::cout << "Press Ctrl+C to stop." << std::endl;
 
 			server.WaitUntilStopped();
