@@ -1,0 +1,119 @@
+# name: test/sql/copy/partitioned/hive_partition_append.test
+# description: test APPEND mode for hive partitioned write
+# group: [partitioned]
+
+require parquet
+
+statement ok
+CREATE TABLE sensor_data(ts TIMESTAMP, value INT);
+
+statement ok
+INSERT INTO sensor_data VALUES
+   (TIMESTAMP '2000-01-01 01:02:03', 42),
+   (TIMESTAMP '2000-02-01 01:02:03', 100),
+   (TIMESTAMP '2000-03-01 12:11:10', 1000)
+;
+
+statement ok
+COPY (SELECT YEAR(ts) AS year, MONTH(ts) AS month, * FROM sensor_data)
+TO '{TEST_DIR}/partitioned_append' (FORMAT PARQUET, PARTITION_BY (year, month), APPEND);
+
+query III
+SELECT year, month, SUM(value) FROM '{TEST_DIR}/partitioned_append/**/*.parquet' GROUP BY ALL ORDER BY ALL
+----
+2000	1	42
+2000	2	100
+2000	3	1000
+
+statement ok
+DELETE FROM sensor_data;
+
+statement ok
+INSERT INTO sensor_data VALUES
+   (TIMESTAMP '2000-01-01 02:02:03', 62),
+   (TIMESTAMP '2000-03-01 13:11:10', 50)
+;
+
+statement ok
+COPY (SELECT YEAR(ts) AS year, MONTH(ts) AS month, * FROM sensor_data)
+TO '{TEST_DIR}/partitioned_append' (FORMAT PARQUET, PARTITION_BY (year, month), APPEND, FILENAME_PATTERN 'my_pattern_{uuid}');
+
+query III
+SELECT year, month, SUM(value) FROM '{TEST_DIR}/partitioned_append/**/*.parquet' GROUP BY ALL ORDER BY ALL
+----
+2000	1	104
+2000	2	100
+2000	3	1050
+
+statement ok
+COPY (SELECT YEAR(ts) AS year, MONTH(ts) AS month, * FROM sensor_data)
+TO '{TEST_DIR}/partitioned_append' (FORMAT PARQUET, PARTITION_BY (year, month), FILENAME_PATTERN 'my_pattern_{uuid}', APPEND);
+
+query III
+SELECT year, month, SUM(value) FROM '{TEST_DIR}/partitioned_append/**/*.parquet' GROUP BY ALL ORDER BY ALL
+----
+2000	1	166
+2000	2	100
+2000	3	1100
+
+statement error
+COPY (SELECT YEAR(ts) AS year, MONTH(ts) AS month, * FROM sensor_data)
+TO '{TEST_DIR}/partitioned_append' (FORMAT PARQUET, PARTITION_BY (year, month), APPEND, FILENAME_PATTERN 'my_pattern_without_uuid');
+----
+APPEND mode requires a {uuid} label in filename_pattern
+
+# a draw that creates the path of a file that exists is followed by another one. The draws observe an interrupt, so
+# a statement that does not stop drawing ends at this timeout
+set query_timeout 30
+
+# the ".." of the extension leaves a name without the UUID, so every draw creates the same path
+statement ok
+COPY (SELECT 1 AS p, 42 AS v)
+TO '{TEST_DIR}/partitioned_append_fixed_name' (FORMAT PARQUET, PARTITION_BY (p), APPEND, FILENAME_PATTERN 'data_{uuid}', FILE_EXTENSION 'x/../fixed');
+
+statement error
+COPY (SELECT 1 AS p, 43 AS v)
+TO '{TEST_DIR}/partitioned_append_fixed_name' (FORMAT PARQUET, PARTITION_BY (p), APPEND, FILENAME_PATTERN 'data_{uuid}', FILE_EXTENSION 'x/../fixed');
+----
+creates the same path
+
+# the file that was there is kept
+query I
+SELECT v FROM read_parquet('{TEST_DIR}/partitioned_append_fixed_name/p=1/fixed')
+----
+42
+
+# a partition without that file is written
+statement ok
+COPY (SELECT 2 AS p, 44 AS v)
+TO '{TEST_DIR}/partitioned_append_fixed_name' (FORMAT PARQUET, PARTITION_BY (p), APPEND, FILENAME_PATTERN 'data_{uuid}', FILE_EXTENSION 'x/../fixed');
+
+# the ".." of the pattern does the same
+statement ok
+COPY (SELECT 1 AS p, 42 AS v)
+TO '{TEST_DIR}/partitioned_append_fixed_pattern' (FORMAT PARQUET, PARTITION_BY (p), APPEND, FILENAME_PATTERN '{uuid}/../fixed');
+
+statement error
+COPY (SELECT 1 AS p, 43 AS v)
+TO '{TEST_DIR}/partitioned_append_fixed_pattern' (FORMAT PARQUET, PARTITION_BY (p), APPEND, FILENAME_PATTERN '{uuid}/../fixed');
+----
+creates the same path
+
+query I
+SELECT v FROM read_parquet('{TEST_DIR}/partitioned_append_fixed_pattern/p=1/fixed.parquet')
+----
+42
+
+# a UUID that follows a "#" stays in the path: every statement writes a file of its own
+loop n 0 3
+
+statement ok
+COPY (SELECT 1 AS p, {n} AS v)
+TO '{TEST_DIR}/partitioned_append_uuid_fragment' (FORMAT PARQUET, PARTITION_BY (p), APPEND, FILENAME_PATTERN 'data_{i}#{uuid}');
+
+endloop
+
+query I
+SELECT count(*) FROM glob('{TEST_DIR}/partitioned_append_uuid_fragment/p=1/*')
+----
+3
