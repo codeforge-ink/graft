@@ -1,7 +1,7 @@
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 
 #include "duckdb/branch/branch_manager.hpp"
-#include "duckdb/branch/pg_wire/pg_client.hpp"
+#include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -104,6 +104,8 @@ PgOverlayTableConfig PgOverlayHelpers::ParseConfig(const DuckTableEntry &table) 
 		return it != table.tags.end() ? it->second : string();
 	};
 	cfg.conn_str = get_tag(PgOverlayTagKeys::CONN_STR);
+	auto engine_str = get_tag(PgOverlayTagKeys::ENGINE);
+	cfg.engine = engine_str.empty() ? DetectEngineTypeFromUri(cfg.conn_str) : UpstreamEngineTypeFromString(engine_str);
 	cfg.pg_schema = get_tag(PgOverlayTagKeys::PG_SCHEMA);
 	cfg.pg_table = get_tag(PgOverlayTagKeys::PG_TABLE);
 	cfg.is_frozen = (get_tag(PgOverlayTagKeys::IS_FROZEN) == "1");
@@ -116,7 +118,49 @@ PgOverlayTableConfig PgOverlayHelpers::ParseConfig(const DuckTableEntry &table) 
 	if (!pg_cols_str.empty()) {
 		cfg.pg_columns = StringUtil::Split(pg_cols_str, ',');
 	}
+	auto native_types_str = get_tag(PgOverlayTagKeys::NATIVE_TYPES);
+	if (!native_types_str.empty()) {
+		cfg.native_types = StringUtil::Split(native_types_str, ',');
+	}
 	return cfg;
+}
+
+string PgOverlayTableConfig::NativeTypeOf(const string &column) const {
+	for (idx_t i = 0; i < pg_columns.size() && i < native_types.size(); i++) {
+		if (StringUtil::CIEquals(pg_columns[i], column)) {
+			return native_types[i] == "?" ? string() : native_types[i];
+		}
+	}
+	return string();
+}
+
+vector<pair<string, LogicalType>> PgOverlayHelpers::MapUpstreamColumns(const UpstreamQueryResult &res,
+                                                                       const ColumnList &columns) {
+	vector<pair<string, LogicalType>> column_map;
+	column_map.reserve(res.columns.size());
+	for (auto &col : res.columns) {
+		Identifier ident(col.name);
+		if (columns.ColumnExists(ident)) {
+			auto &local_col = columns.GetColumn(ident);
+			column_map.emplace_back(local_col.Name().GetIdentifierName(), local_col.Type());
+		} else {
+			column_map.emplace_back(col.name, col.duck_type);
+		}
+	}
+	return column_map;
+}
+
+void PgOverlayHelpers::ParseUpstreamRow(const UpstreamDialect &dialect, const UpstreamQueryResult &res,
+                                        const vector<pair<string, LogicalType>> &column_map, const UpstreamRow &row,
+                                        unordered_map<string, Value> &out_values) {
+	D_ASSERT(column_map.size() == res.columns.size());
+	auto count = MinValue<idx_t>(column_map.size(), row.values.size());
+	for (idx_t c = 0; c < count; c++) {
+		auto &target = column_map[c];
+		out_values[target.first] = row.is_null[c]
+		                               ? Value(target.second)
+		                               : dialect.ParseWireValue(row.values[c], target.second, &res.columns[c]);
+	}
 }
 
 string PgOverlayHelpers::DeltaTableName(const string &local_table_name) {
@@ -135,7 +179,7 @@ string PgOverlayHelpers::ComputePkKey(const vector<string> &pk_cols, const unord
 		if (it == row_values.end() || it->second.IsNull()) {
 			yyjson_mut_arr_add_null(doc, arr);
 		} else {
-			auto s = it->second.ToString();
+			auto s = OverlayValueCodec::FormatCanonicalJsonText(it->second);
 			yyjson_mut_arr_add_strcpy(doc, arr, s.c_str());
 		}
 	}
@@ -169,7 +213,7 @@ string PgOverlayHelpers::SerializeRowJson(const vector<string> &col_names,
 		if (it == row_values.end() || it->second.IsNull()) {
 			yyjson_mut_obj_add_null(doc, obj, col.c_str());
 		} else {
-			auto s = it->second.ToString();
+			auto s = OverlayValueCodec::FormatCanonicalJsonText(it->second);
 			yyjson_mut_obj_add_strcpy(doc, obj, col.c_str(), s.c_str());
 		}
 	}
@@ -204,7 +248,7 @@ unordered_map<string, Value> PgOverlayHelpers::DeserializeRowJson(const string &
 				result[cname] = Value(col.Type());
 			} else if (yyjson_is_str(val)) {
 				string s(yyjson_get_str(val), yyjson_get_len(val));
-				result[cname] = PgWireCodec::ParsePgTextValue(s, col.Type());
+				result[cname] = OverlayValueCodec::ParseCanonicalTextValue(s, col.Type());
 			} else {
 				result[cname] = Value(col.Type());
 			}
@@ -384,10 +428,15 @@ void PgOverlayHelpers::AppendDeltaRecord(ClientContext &context, DuckTableEntry 
 //===--------------------------------------------------------------------===//
 namespace {
 
-string TryTranslateBoundExprToPgSql(const string &col_name, const Expression &expr) {
-	auto qcol = PgWireCodec::QuotePgIdent(col_name);
+string TryTranslateBoundExprToUpstreamSql(const UpstreamDialect &dialect, const string &col_name,
+                                          const LogicalType &col_type, const string &native_type,
+                                          const Expression &expr) {
+	auto qcol = dialect.QuoteIdent(col_name);
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &cmp = expr.Cast<BoundFunctionExpression>();
+		if (!dialect.CanPushFilterOp(col_type, native_type, cmp.GetExpressionType())) {
+			return "";
+		}
 		string op;
 		switch (cmp.GetExpressionType()) {
 		case ExpressionType::COMPARE_EQUAL:
@@ -416,7 +465,7 @@ string TryTranslateBoundExprToPgSql(const string &col_name, const Expression &ex
 		if (lhs.GetExpressionClass() == ExpressionClass::BOUND_REF &&
 		    rhs.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
 			auto &val = rhs.Cast<BoundConstantExpression>().GetValue();
-			return StringUtil::Format("%s %s %s", qcol, op, PgWireCodec::FormatPgLiteral(val));
+			return StringUtil::Format("%s %s %s", qcol, op, dialect.FormatLiteral(val));
 		}
 		return "";
 	}
@@ -424,6 +473,9 @@ string TryTranslateBoundExprToPgSql(const string &col_name, const Expression &ex
 	case ExpressionClass::BOUND_OPERATOR: {
 		auto &bop = expr.Cast<BoundOperatorExpression>();
 		auto &children = bop.GetChildren();
+		if (!dialect.CanPushFilterOp(col_type, native_type, bop.GetExpressionType())) {
+			return "";
+		}
 		if (bop.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL && children.size() == 1 &&
 		    children[0]->GetExpressionClass() == ExpressionClass::BOUND_REF) {
 			return qcol + " IS NULL";
@@ -442,7 +494,7 @@ string TryTranslateBoundExprToPgSql(const string &col_name, const Expression &ex
 				if (i > 1) {
 					list += ", ";
 				}
-				list += PgWireCodec::FormatPgLiteral(children[i]->Cast<BoundConstantExpression>().GetValue());
+				list += dialect.FormatLiteral(children[i]->Cast<BoundConstantExpression>().GetValue());
 			}
 			return StringUtil::Format("%s IN (%s)", qcol, list);
 		}
@@ -453,7 +505,7 @@ string TryTranslateBoundExprToPgSql(const string &col_name, const Expression &ex
 		bool is_and = (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND);
 		vector<string> parts;
 		for (auto &child : conj.GetChildren()) {
-			auto sub = TryTranslateBoundExprToPgSql(col_name, *child);
+			auto sub = TryTranslateBoundExprToUpstreamSql(dialect, col_name, col_type, native_type, *child);
 			if (sub.empty()) {
 				if (!is_and) {
 					return "";
@@ -469,16 +521,25 @@ string TryTranslateBoundExprToPgSql(const string &col_name, const Expression &ex
 	}
 }
 
-string TryTranslateFilterToPgSql(const string &col_name, const LogicalType &col_type, const TableFilter &filter) {
-	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
-		auto &ef = filter.Cast<ExpressionFilter>();
-		if (ef.expr) {
-			return TryTranslateBoundExprToPgSql(col_name, *ef.expr);
+string TryTranslateFilterToUpstreamSql(const UpstreamDialect &dialect, const string &col_name,
+                                       const LogicalType &col_type, const string &native_type,
+                                       const TableFilter &filter) {
+	try {
+		if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
+			auto &ef = filter.Cast<ExpressionFilter>();
+			if (ef.expr) {
+				return TryTranslateBoundExprToUpstreamSql(dialect, col_name, col_type, native_type, *ef.expr);
+			}
+			return "";
 		}
+		auto ef = ExpressionFilter::FromTableFilter(filter, col_type);
+		return (ef && ef->expr)
+		           ? TryTranslateBoundExprToUpstreamSql(dialect, col_name, col_type, native_type, *ef->expr)
+		           : "";
+	} catch (Exception &) {
+		// Unrepresentable upstream literals (e.g. NaN, infinity) are evaluated locally instead.
 		return "";
 	}
-	auto ef = ExpressionFilter::FromTableFilter(filter, col_type);
-	return (ef && ef->expr) ? TryTranslateBoundExprToPgSql(col_name, *ef->expr) : "";
 }
 
 bool EvaluateFilterOnValue(ClientContext &context, const Value &val, const LogicalType &col_type,
@@ -561,7 +622,9 @@ static unique_ptr<GlobalTableFunctionState> PgOverlayScanInit(ClientContext &con
 		col_defaults[cname] = EvaluateColumnDefault(context, col);
 	}
 
-	// Build pushed-down WHERE predicates (only on columns that exist on PG).
+	const auto &dialect = UpstreamFactory::GetDialect(cfg.engine);
+
+	// Build pushed-down WHERE predicates (only on columns that exist upstream).
 	vector<string> pushed_predicates;
 	if (input.filters) {
 		for (auto &kv : *input.filters) {
@@ -576,7 +639,8 @@ static unique_ptr<GlobalTableFunctionState> PgOverlayScanInit(ClientContext &con
 			auto &col_def = columns.GetColumn(PhysicalIndex(col_id));
 			const auto &cname = col_def.Name().GetIdentifierName();
 			if (pg_col_set.find(cname) != pg_col_set.end()) {
-				auto sql_pred = TryTranslateFilterToPgSql(cname, col_def.Type(), kv.Filter());
+				auto sql_pred = TryTranslateFilterToUpstreamSql(dialect, cname, col_def.Type(), cfg.NativeTypeOf(cname),
+				                                                kv.Filter());
 				if (!sql_pred.empty()) {
 					pushed_predicates.push_back("(" + sql_pred + ")");
 				}
@@ -674,26 +738,15 @@ static unique_ptr<GlobalTableFunctionState> PgOverlayScanInit(ClientContext &con
 		state->materialized_rows.push_back(std::move(projected));
 	};
 
-	// 1. Stream live PG rows and mask any PK present in delta_map (deleted or overridden by update).
-	auto pg_params = PgConnectionParams::Parse(cfg.conn_str);
-	PgClient client(pg_params);
-	client.Connect();
-	auto pg_res = client.FetchTableRows(cfg.pg_schema, cfg.pg_table, fetch_cols, where_sql);
+	// 1. Stream live upstream rows and mask any PK present in delta_map (deleted or overridden by update).
+	auto client = UpstreamFactory::CreateClient(cfg.conn_str);
+	client->Connect();
+	auto up_res = client->FetchTableRows(cfg.pg_schema, cfg.pg_table, fetch_cols, where_sql);
 
-	for (auto &pg_row : pg_res.rows) {
+	auto col_map = PgOverlayHelpers::MapUpstreamColumns(up_res, columns);
+	for (auto &up_row : up_res.rows) {
 		unordered_map<string, Value> row_vals;
-		for (idx_t c = 0; c < pg_res.columns.size() && c < pg_row.values.size(); c++) {
-			const auto &cname = pg_res.columns[c].name;
-			LogicalType target_type = pg_res.columns[c].duck_type;
-			if (columns.ColumnExists(Identifier(cname))) {
-				target_type = columns.GetColumn(Identifier(cname)).Type();
-			}
-			if (pg_row.is_null[c]) {
-				row_vals[cname] = Value(target_type);
-			} else {
-				row_vals[cname] = PgWireCodec::ParsePgTextValue(pg_row.values[c], target_type);
-			}
-		}
+		PgOverlayHelpers::ParseUpstreamRow(dialect, up_res, col_map, up_row, row_vals);
 		// Fill any locally added columns with their defaults.
 		for (auto &col : columns.Physical()) {
 			const auto &cname = col.Name().GetIdentifierName();
@@ -798,31 +851,22 @@ static void EnsureOverlaySchemaExists(Catalog &catalog, CatalogTransaction tx) {
 	catalog.CreateSchema(tx, schema_info);
 }
 
-static void ValidateUpstreamUriScheme(const string &conn_str) {
-	auto pos = conn_str.find("://");
-	if (pos == string::npos) {
-		return;
-	}
-	auto scheme = StringUtil::Lower(conn_str.substr(0, pos));
-	if (scheme != "postgres" && scheme != "postgresql") {
-		throw NotImplementedException(
-		    "Database engine scheme \"%s://\" is not yet supported in Graft v0.1 (currently supported: postgres://, "
-		    "postgresql://)",
-		    scheme);
-	}
-}
-
 vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, const string &conn_str,
                                                      const string &schema_override, const string &table_filter) {
-	ValidateUpstreamUriScheme(conn_str);
-	auto params = PgConnectionParams::Parse(conn_str);
+	UpstreamFactory::ValidateUriScheme(conn_str);
+	auto params = UpstreamConnectionParams::Parse(conn_str);
 	if (!schema_override.empty()) {
 		params.schema = schema_override;
 	}
+	if (params.engine == UpstreamEngineType::MYSQL && params.schema.empty()) {
+		throw InvalidInputException(
+		    "MySQL MOUNT requires a database name in the URI (e.g., mysql://user:pass@host:3306/dbname) or an "
+		    "explicit SCHEMA '<dbname>' clause");
+	}
 
-	PgClient client(params);
-	client.Connect();
-	auto pg_tables = client.IntrospectSchema(params.schema);
+	auto client = UpstreamFactory::CreateClient(conn_str);
+	client->Connect();
+	auto up_tables = client->IntrospectSchema(params.schema);
 
 	auto &storage = GetBranchableStorage(context);
 	auto &db = storage.GetAttached();
@@ -840,29 +884,33 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 	    catalog.GetSchema(tx, Identifier(PgOverlayTagKeys::SCHEMA_NAME), OnEntryNotFound::THROW_EXCEPTION);
 
 	vector<PgMountTableResult> results;
-	for (auto &pg_tbl : pg_tables) {
-		if (!table_filter.empty() && pg_tbl.table_name != table_filter) {
+	for (auto &up_tbl : up_tables) {
+		if (!table_filter.empty() && up_tbl.table_name != table_filter) {
 			continue;
 		}
-		if (pg_tbl.columns.empty()) {
+		if (up_tbl.columns.empty()) {
 			continue;
 		}
 
 		// 1. Create the user-facing overlay table entry in main schema (0 rows copied!).
-		auto create_info = make_uniq<CreateTableInfo>(*main_schema, Identifier(pg_tbl.table_name));
+		auto create_info = make_uniq<CreateTableInfo>(*main_schema, Identifier(up_tbl.table_name));
 		create_info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
-		vector<string> pg_col_names;
-		for (auto &col : pg_tbl.columns) {
+		vector<string> up_col_names;
+		vector<string> up_native_types;
+		for (auto &col : up_tbl.columns) {
 			create_info->columns.AddColumn(ColumnDefinition(Identifier(col.name), col.duck_type));
-			pg_col_names.push_back(col.name);
+			up_col_names.push_back(col.name);
+			up_native_types.push_back(col.native_type_name.empty() ? "?" : StringUtil::Lower(col.native_type_name));
 		}
 		create_info->tags[PgOverlayTagKeys::IS_OVERLAY] = "1";
 		create_info->tags[PgOverlayTagKeys::IS_FROZEN] = "0";
+		create_info->tags[PgOverlayTagKeys::ENGINE] = UpstreamEngineTypeToString(params.engine);
 		create_info->tags[PgOverlayTagKeys::CONN_STR] = conn_str;
-		create_info->tags[PgOverlayTagKeys::PG_SCHEMA] = pg_tbl.schema_name;
-		create_info->tags[PgOverlayTagKeys::PG_TABLE] = pg_tbl.table_name;
-		create_info->tags[PgOverlayTagKeys::PK_COLS] = StringUtil::Join(pg_tbl.primary_key_columns, ",");
-		create_info->tags[PgOverlayTagKeys::PG_COLS] = StringUtil::Join(pg_col_names, ",");
+		create_info->tags[PgOverlayTagKeys::PG_SCHEMA] = up_tbl.schema_name;
+		create_info->tags[PgOverlayTagKeys::PG_TABLE] = up_tbl.table_name;
+		create_info->tags[PgOverlayTagKeys::PK_COLS] = StringUtil::Join(up_tbl.primary_key_columns, ",");
+		create_info->tags[PgOverlayTagKeys::PG_COLS] = StringUtil::Join(up_col_names, ",");
+		create_info->tags[PgOverlayTagKeys::NATIVE_TYPES] = StringUtil::Join(up_native_types, ",");
 
 		auto binder = Binder::CreateBinder(context);
 		auto bound_info = binder->BindCreateTableInfo(std::move(create_info), *main_schema);
@@ -870,7 +918,7 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 
 		// 2. Create the per-table CoW delta log table in __pgbranch schema.
 		auto delta_info = make_uniq<CreateTableInfo>(*pgbranch_schema,
-		                                             Identifier(PgOverlayHelpers::DeltaTableName(pg_tbl.table_name)));
+		                                             Identifier(PgOverlayHelpers::DeltaTableName(up_tbl.table_name)));
 		delta_info->on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
 		delta_info->columns.AddColumn(ColumnDefinition(Identifier("seq"), LogicalType::BIGINT));
 		delta_info->columns.AddColumn(ColumnDefinition(Identifier("pk_key"), LogicalType::VARCHAR));
@@ -882,11 +930,11 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 		catalog.CreateTable(tx, *bound_delta);
 
 		PgMountTableResult r;
-		r.table_name = pg_tbl.table_name;
-		r.pg_schema = pg_tbl.schema_name;
-		r.pg_table = pg_tbl.table_name;
-		r.column_count = pg_tbl.columns.size();
-		r.pk_columns = StringUtil::Join(pg_tbl.primary_key_columns, ",");
+		r.table_name = up_tbl.table_name;
+		r.pg_schema = up_tbl.schema_name;
+		r.pg_table = up_tbl.table_name;
+		r.column_count = up_tbl.columns.size();
+		r.pk_columns = StringUtil::Join(up_tbl.primary_key_columns, ",");
 		r.is_frozen = false;
 		results.push_back(std::move(r));
 	}
@@ -928,11 +976,11 @@ idx_t PgOverlayManager::FreezeTable(ClientContext &context, const string &table_
 		col_defaults[col.Name().GetIdentifierName()] = EvaluateColumnDefault(context, col);
 	}
 
-	// Fetch all live PG rows and merge with delta_map, then materialize into table's native columnar DataTable.
-	auto pg_params = PgConnectionParams::Parse(cfg.conn_str);
-	PgClient client(pg_params);
-	client.Connect();
-	auto pg_res = client.FetchTableRows(cfg.pg_schema, cfg.pg_table, cfg.pg_columns);
+	// Fetch all live upstream rows and merge with delta_map, then materialize into table's native columnar DataTable.
+	auto client = UpstreamFactory::CreateClient(cfg.conn_str);
+	const auto &dialect = client->Dialect();
+	client->Connect();
+	auto up_res = client->FetchTableRows(cfg.pg_schema, cfg.pg_table, cfg.pg_columns);
 
 	auto &dt = table.GetStorage();
 	LocalAppendState append_state;
@@ -965,17 +1013,10 @@ idx_t PgOverlayManager::FreezeTable(ClientContext &context, const string &table_
 		}
 	};
 
-	for (auto &pg_row : pg_res.rows) {
+	auto col_map = PgOverlayHelpers::MapUpstreamColumns(up_res, columns);
+	for (auto &up_row : up_res.rows) {
 		unordered_map<string, Value> row_vals;
-		for (idx_t c = 0; c < pg_res.columns.size() && c < pg_row.values.size(); c++) {
-			const auto &cname = pg_res.columns[c].name;
-			LogicalType target_type = pg_res.columns[c].duck_type;
-			if (columns.ColumnExists(Identifier(cname))) {
-				target_type = columns.GetColumn(Identifier(cname)).Type();
-			}
-			row_vals[cname] =
-			    pg_row.is_null[c] ? Value(target_type) : PgWireCodec::ParsePgTextValue(pg_row.values[c], target_type);
-		}
+		PgOverlayHelpers::ParseUpstreamRow(dialect, up_res, col_map, up_row, row_vals);
 		string pk_key = PgOverlayHelpers::ComputePkKey(cfg.pk_columns, row_vals);
 		if (!pk_key.empty() && delta_map.entries.find(pk_key) != delta_map.entries.end()) {
 			continue;

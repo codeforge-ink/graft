@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "duckdb/branch/pg_wire/pg_client.hpp"
+#include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -29,24 +29,31 @@ struct PgOverlayTagKeys {
 	static constexpr const char *IS_OVERLAY = "pgbranch_overlay";
 	static constexpr const char *IS_FROZEN = "pgbranch_frozen";
 	static constexpr const char *CONN_STR = "pgbranch_conn";
+	static constexpr const char *ENGINE = "graft_engine";
 	static constexpr const char *PG_SCHEMA = "pgbranch_pg_schema";
 	static constexpr const char *PG_TABLE = "pgbranch_pg_table";
 	static constexpr const char *PK_COLS = "pgbranch_pk";
 	static constexpr const char *PG_COLS = "pgbranch_pg_cols";
+	static constexpr const char *NATIVE_TYPES = "graft_native_types";
 };
 
 struct PgOverlayTableConfig {
 	string local_table_name;
+	UpstreamEngineType engine = UpstreamEngineType::POSTGRES;
 	string conn_str;
 	string pg_schema;
 	string pg_table;
 	vector<string> pk_columns;
 	vector<string> pg_columns;
+	//! Lower-case upstream type names parallel to pg_columns (empty entries when unknown).
+	vector<string> native_types;
 	bool is_frozen = false;
 
 	bool HasPrimaryKey() const {
 		return !pk_columns.empty();
 	}
+	//! Returns the upstream type name of an upstream column, or "" if unknown.
+	string NativeTypeOf(const string &column) const;
 };
 
 struct PgOverlayDeltaState {
@@ -106,6 +113,14 @@ struct PgOverlayHelpers {
 	static string ComputeRowHash(const vector<string> &col_names, const unordered_map<string, Value> &row_values);
 	static string SerializeRowJson(const vector<string> &col_names, const unordered_map<string, Value> &row_values);
 	static unordered_map<string, Value> DeserializeRowJson(const string &json, const ColumnList &columns);
+
+	//! Converts one upstream result row into canonical local column names and local column types.
+	static void ParseUpstreamRow(const UpstreamDialect &dialect, const UpstreamQueryResult &res,
+	                             const vector<pair<string, LogicalType>> &column_map, const UpstreamRow &row,
+	                             unordered_map<string, Value> &out_values);
+	//! Precomputes the (canonical local name, local type) of every result column for ParseUpstreamRow.
+	static vector<pair<string, LogicalType>> MapUpstreamColumns(const UpstreamQueryResult &res,
+	                                                            const ColumnList &columns);
 
 	//! Reads the current net per-PK delta map from __pgbranch.__delta_<T> in the given catalog.
 	static PgOverlayDeltaMap ReadDeltaMap(Catalog &catalog, optional_ptr<ClientContext> context,

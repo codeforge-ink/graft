@@ -322,7 +322,7 @@ TEST_CASE("Overlay: MOUNT, multi-branch CoW DML isolation, AT time-travel, rollb
 		Connection con(db);
 
 		// 0. Unsupported database engine scheme produces a clear error
-		auto bad_scheme = con.Query("MOUNT 'mysql://readonly:secret@127.0.0.1:3306/app';");
+		auto bad_scheme = con.Query("MOUNT 'oracle://readonly:secret@127.0.0.1:1521/app';");
 		REQUIRE(bad_scheme->HasError());
 		REQUIRE(StringUtil::Contains(bad_scheme->GetError(), "not yet supported"));
 

@@ -1,7 +1,14 @@
 #include "duckdb.hpp"
 #include "duckdb/branch/branch_manager.hpp"
-#include "duckdb/branch/pg_wire/pg_protocol.hpp"
+#include "duckdb/branch/net/tcp_socket.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
+#include "duckdb/branch/server/graft_server_base.hpp"
+#include "duckdb/branch/server/mysql_wire_server.hpp"
 #include "duckdb/branch/server/pg_wire_server.hpp"
+#include "duckdb/branch/upstream/upstream_client.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
+#include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -16,6 +23,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,7 +38,7 @@ using namespace duckdb;
 
 namespace {
 
-GraftPgWireServer *g_active_server = nullptr;
+volatile sig_atomic_t g_stop_requested = 0;
 bool g_use_ansi_color = false;
 
 void InitConsoleUtf8AndColor() {
@@ -62,9 +70,7 @@ static constexpr const char *ANSI_CYAN = "\x1b[36m";
 static constexpr const char *ANSI_RED = "\x1b[31m";
 
 void SignalHandler(int) {
-	if (g_active_server) {
-		g_active_server->Stop();
-	}
+	g_stop_requested = 1;
 }
 
 void PrintUsage() {
@@ -72,13 +78,14 @@ void PrintUsage() {
 
 Usage:
   graft [options]                    Start interactive SQL shell
-  graft serve [options]              Start wire-protocol proxy server
+  graft serve [options]              Start wire-protocol proxy server (PostgreSQL v3 or MySQL 8.0 v10)
 
 Options:
-  --mount <uri>          Upstream database URI (e.g. postgres://user:pass@127.0.0.1:5432/demo)
+  --mount <uri>          Upstream database URI (postgres://... or mysql://...)
   --store <path>         Local Graft CoW branch store file (default: ./graft.db)
-  --schema <name>        Upstream schema to mount (default: public)
-  --listen <host:port>   Listen address for 'graft serve' (default: 127.0.0.1:5433)
+  --schema <name>        Upstream schema/database override (PG default: public, MySQL default: URI database)
+  --protocol <mode>      Wire proxy protocol for 'graft serve': auto | pg | mysql (default: auto)
+  --listen <host:port>   Listen address for 'graft serve' (default: 127.0.0.1:5433 for PG, 127.0.0.1:3307 for MySQL)
   -c <sql>               Execute SQL command(s) and exit
   -v, --verbose          Log incoming SQL statements in 'graft serve' mode
   -h, --help             Show this help message
@@ -124,7 +131,8 @@ string GetActiveBranchLabel(Connection &con) {
 				return sf.GetBranchManager().GetActiveBranch();
 			}
 		}
-	} catch (...) {
+	} catch (const std::exception &) {
+		// Fall back to default branch label if storage is not branched.
 	}
 	return "main";
 }
@@ -187,23 +195,30 @@ void PrintClickHouseTable(QueryResult &res) {
 		idx_t width = 0;
 		bool is_null = false;
 	};
-	vector<vector<Cell>> grid(nrows, vector<Cell>(ncols));
-	for (idx_t r = 0; r < nrows; r++) {
-		for (idx_t c = 0; c < ncols; c++) {
-			auto val = col_data.GetValue(c, r);
-			Cell cell;
-			if (val.IsNull()) {
-				cell.text = "NULL";
-				cell.width = 4;
-				cell.is_null = true;
-			} else {
-				cell.text = SanitizeCellText(val.ToString());
-				cell.width = DisplayWidth(cell.text);
+	vector<vector<Cell>> grid;
+	grid.reserve(nrows);
+	for (auto &chunk : col_data.Chunks()) {
+		idx_t chunk_size = chunk.size();
+		for (idx_t r = 0; r < chunk_size; r++) {
+			vector<Cell> row(ncols);
+			for (idx_t c = 0; c < ncols; c++) {
+				auto val = chunk.GetValue(c, r);
+				Cell cell;
+				if (val.IsNull()) {
+					cell.text = "NULL";
+					cell.width = 4;
+					cell.is_null = true;
+				} else {
+					cell.text = SanitizeCellText(val.ToString());
+					cell.width = DisplayWidth(cell.text);
+				}
+				col_widths[c] = MaxValue<idx_t>(col_widths[c], cell.width);
+				row[c] = std::move(cell);
 			}
-			col_widths[c] = MaxValue<idx_t>(col_widths[c], cell.width);
-			grid[r][c] = std::move(cell);
+			grid.push_back(std::move(row));
 		}
 	}
+	nrows = grid.size();
 
 	idx_t num_digits = to_string(nrows).size();
 	// Gutter format: " " + right-aligned row_num + ". " -> total width = num_digits + 3
@@ -269,7 +284,7 @@ bool ExecuteAndPrint(Connection &con, const string &sql) {
 	bool ok = true;
 	idx_t last_rows = 0;
 	bool saw_result_set = false;
-	for (QueryResult *cur = res.get(); cur != nullptr; cur = cur->next.get()) {
+	for (optional_ptr<QueryResult> cur = res.get(); cur; cur = cur->next.get()) {
 		if (cur->HasError()) {
 			std::cerr << Ansi(ANSI_RED) << "Error: " << Ansi(ANSI_RESET) << cur->GetError() << std::endl;
 			ok = false;
@@ -300,15 +315,139 @@ bool HasMountedTables(Connection &con) {
 	return !res->HasError() && res->RowCount() > 0;
 }
 
-void ParseListenAddr(const string &listen_str, string &out_host, uint16_t &out_port) {
-	auto colon = listen_str.rfind(':');
-	if (colon == string::npos) {
-		out_host = listen_str;
-		out_port = 5433;
+void ParseListenAddr(const string &listen_str, uint16_t default_port, string &out_host, uint16_t &out_port) {
+	auto parse_port = [&](const string &port_str) -> uint16_t {
+		if (port_str.empty()) {
+			throw InvalidInputException("Invalid listen port: empty");
+		}
+		uint64_t val = 0;
+		for (char ch : port_str) {
+			if (ch < '0' || ch > '9') {
+				throw InvalidInputException("Invalid listen port: %s", port_str);
+			}
+			val = val * 10 + static_cast<uint64_t>(ch - '0');
+			if (val > 65535) {
+				throw InvalidInputException("Listen port out of range: %s", port_str);
+			}
+		}
+		return static_cast<uint16_t>(val);
+	};
+
+	if (!listen_str.empty() && listen_str.front() == '[') {
+		auto close_bracket = listen_str.find(']');
+		if (close_bracket == string::npos) {
+			throw InvalidInputException("Invalid IPv6 listen address: %s", listen_str);
+		}
+		out_host = listen_str.substr(0, close_bracket + 1);
+		if (close_bracket + 1 < listen_str.size() && listen_str[close_bracket + 1] == ':') {
+			out_port = parse_port(listen_str.substr(close_bracket + 2));
+		} else {
+			out_port = default_port;
+		}
 		return;
 	}
-	out_host = listen_str.substr(0, colon);
-	out_port = static_cast<uint16_t>(std::stoul(listen_str.substr(colon + 1)));
+
+	auto first_colon = listen_str.find(':');
+	auto last_colon = listen_str.rfind(':');
+	if (last_colon == string::npos || first_colon != last_colon) {
+		out_host = listen_str;
+		out_port = default_port;
+		return;
+	}
+	out_host = listen_str.substr(0, last_colon);
+	out_port = parse_port(listen_str.substr(last_colon + 1));
+}
+
+string DetectMountedDbName(Connection &con, const string &mount_uri, const string &mount_schema) {
+	if (!mount_uri.empty()) {
+		try {
+			auto parsed = UpstreamConnectionParams::Parse(mount_uri);
+			if (parsed.engine == UpstreamEngineType::MYSQL) {
+				if (!mount_schema.empty()) {
+					return mount_schema;
+				}
+				if (!parsed.database.empty()) {
+					return parsed.database;
+				}
+			} else if (!parsed.database.empty()) {
+				return parsed.database;
+			}
+		} catch (const std::exception &) {
+			// Fall back to catalog inspection when mount URI cannot be parsed.
+		}
+	}
+	try {
+		auto &db_mgr = DatabaseManager::Get(*con.context);
+		auto db_name = db_mgr.GetDefaultDatabase();
+		auto attached = db_mgr.GetDatabase(db_name);
+		if (attached) {
+			auto &catalog = attached->GetCatalog().Cast<DuckCatalog>();
+			auto tx = catalog.GetCatalogTransaction(*con.context);
+			auto main_schema = catalog.GetSchema(tx, Identifier::DefaultSchema(), OnEntryNotFound::RETURN_NULL);
+			if (main_schema) {
+				string detected;
+				main_schema->Scan(*con.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (!detected.empty() || entry.type != CatalogType::TABLE_ENTRY) {
+						return;
+					}
+					auto &tbl = entry.Cast<DuckTableEntry>();
+					if (PgOverlayHelpers::IsPgOverlayTable(tbl)) {
+						auto ocfg = PgOverlayHelpers::ParseConfig(tbl);
+						if (ocfg.engine == UpstreamEngineType::MYSQL && !ocfg.pg_schema.empty()) {
+							detected = ocfg.pg_schema;
+						} else if (!ocfg.conn_str.empty()) {
+							auto parsed = UpstreamConnectionParams::Parse(ocfg.conn_str);
+							if (!parsed.database.empty()) {
+								detected = parsed.database;
+							}
+						}
+					}
+				});
+				if (!detected.empty()) {
+					return detected;
+				}
+			}
+		}
+	} catch (const std::exception &) {
+		// Store may not contain any mounted overlay tables.
+	}
+	return "graft";
+}
+
+UpstreamEngineType DetectStoreEngine(Connection &con, const string &mount_uri) {
+	if (!mount_uri.empty()) {
+		return DetectEngineTypeFromUri(mount_uri);
+	}
+	try {
+		auto &db_mgr = DatabaseManager::Get(*con.context);
+		auto db_name = db_mgr.GetDefaultDatabase();
+		auto attached = db_mgr.GetDatabase(db_name);
+		if (attached) {
+			auto &catalog = attached->GetCatalog().Cast<DuckCatalog>();
+			auto tx = catalog.GetCatalogTransaction(*con.context);
+			auto main_schema = catalog.GetSchema(tx, Identifier::DefaultSchema(), OnEntryNotFound::RETURN_NULL);
+			if (main_schema) {
+				UpstreamEngineType found = UpstreamEngineType::POSTGRES;
+				bool has_any = false;
+				main_schema->Scan(*con.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (has_any || entry.type != CatalogType::TABLE_ENTRY) {
+						return;
+					}
+					auto &tbl = entry.Cast<DuckTableEntry>();
+					if (PgOverlayHelpers::IsPgOverlayTable(tbl)) {
+						found = PgOverlayHelpers::ParseConfig(tbl).engine;
+						has_any = true;
+					}
+				});
+				if (has_any) {
+					return found;
+				}
+			}
+		}
+	} catch (const std::exception &) {
+		// Fall back to PostgreSQL dialect if no overlay table is mounted.
+	}
+	return UpstreamEngineType::POSTGRES;
 }
 
 } // namespace
@@ -321,7 +460,8 @@ int main(int argc, char **argv) {
 	string mount_uri;
 	string store_path = "graft.db";
 	string mount_schema;
-	string listen_addr = "127.0.0.1:5433";
+	string protocol_mode = "auto";
+	string listen_addr;
 	string one_shot_sql;
 
 	int i = 1;
@@ -345,6 +485,8 @@ int main(int argc, char **argv) {
 			store_path = argv[++i];
 		} else if (arg == "--schema" && i + 1 < argc) {
 			mount_schema = argv[++i];
+		} else if (arg == "--protocol" && i + 1 < argc) {
+			protocol_mode = StringUtil::Lower(argv[++i]);
 		} else if (arg == "--listen" && i + 1 < argc) {
 			listen_addr = argv[++i];
 		} else if (arg == "-c" && i + 1 < argc) {
@@ -377,7 +519,10 @@ int main(int argc, char **argv) {
 					std::cerr << "Failed to commit initial mount: " << cres->GetError() << std::endl;
 					return 1;
 				}
-				auto parsed = PgConnectionParams::Parse(mount_uri);
+				auto parsed = UpstreamConnectionParams::Parse(mount_uri);
+				if (!mount_schema.empty()) {
+					parsed.schema = mount_schema;
+				}
 				std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Mounted "
 				          << parsed.ToRedactedString() << " (" << mres->RowCount() << " tables, 0 rows copied)"
 				          << std::endl;
@@ -397,26 +542,68 @@ int main(int argc, char **argv) {
 		}
 
 		if (serve_mode) {
+			bool use_mysql = false;
+			if (protocol_mode == "mysql") {
+				use_mysql = true;
+			} else if (protocol_mode == "pg" || protocol_mode == "postgres" || protocol_mode == "postgresql") {
+				use_mysql = false;
+			} else if (protocol_mode == "auto") {
+				use_mysql = (DetectStoreEngine(con, mount_uri) == UpstreamEngineType::MYSQL);
+			} else {
+				std::cerr << "Invalid --protocol value: " << protocol_mode << " (expected auto, pg, or mysql)"
+				          << std::endl;
+				return 1;
+			}
+
 			GraftServerConfig cfg;
-			ParseListenAddr(listen_addr, cfg.listen_host, cfg.listen_port);
+			uint16_t default_port = use_mysql ? 3307 : 5433;
+			if (listen_addr.empty()) {
+				cfg.listen_host = "127.0.0.1";
+				cfg.listen_port = default_port;
+			} else {
+				ParseListenAddr(listen_addr, default_port, cfg.listen_host, cfg.listen_port);
+			}
 			cfg.default_branch = GetActiveBranchLabel(con);
 			cfg.verbose = verbose;
 
-			GraftPgWireServer server(db, cfg);
-			uint16_t port = server.Start();
-			g_active_server = &server;
+			if (!TcpSocket::IsLoopbackHost(cfg.listen_host)) {
+				std::cerr << Ansi(ANSI_RED) << "Warning: " << Ansi(ANSI_RESET)
+				          << "Graft wire server is binding to non-loopback host '" << cfg.listen_host
+				          << "' with no authentication enabled. Restrict network access accordingly." << std::endl;
+			}
+
+			unique_ptr<GraftWireServerBase> server;
+			if (use_mysql) {
+				server = make_uniq<GraftMysqlWireServer>(db, cfg);
+			} else {
+				server = make_uniq<GraftPgWireServer>(db, cfg);
+			}
+			uint16_t port = server->Start();
+			g_stop_requested = 0;
 			std::signal(SIGINT, SignalHandler);
 			std::signal(SIGTERM, SignalHandler);
 
-			std::cout << "Graft PG Wire v3 server listening on " << cfg.listen_host << ":" << port << std::endl;
-			std::cout << "Connect with: psql \"postgres://postgres@" << cfg.listen_host << ":" << port << "/demo\""
-			          << std::endl;
-			std::cout << "Select branch on connect: psql \"postgres://postgres@" << cfg.listen_host << ":" << port
-			          << "/demo?options=-c%20branch%3Dmain\"" << std::endl;
+			string hint_db = DetectMountedDbName(con, mount_uri, mount_schema);
+			if (use_mysql) {
+				std::cout << "Graft MySQL 8.0 Wire v10 server listening on " << cfg.listen_host << ":" << port
+				          << std::endl;
+				std::cout << "Connect with: mysql -h " << cfg.listen_host << " -P " << port << " -u root " << hint_db
+				          << std::endl;
+				std::cout << "Select branch on connect: mysql -h " << cfg.listen_host << " -P " << port << " -u root \""
+				          << hint_db << "/main\"" << std::endl;
+			} else {
+				std::cout << "Graft PG Wire v3 server listening on " << cfg.listen_host << ":" << port << std::endl;
+				std::cout << "Connect with: psql \"postgres://postgres@" << cfg.listen_host << ":" << port << "/"
+				          << hint_db << "\"" << std::endl;
+				std::cout << "Select branch on connect: psql \"postgres://postgres@" << cfg.listen_host << ":" << port
+				          << "/" << hint_db << "?options=-c%20branch%3Dmain\"" << std::endl;
+			}
 			std::cout << "Press Ctrl+C to stop." << std::endl;
 
-			server.WaitUntilStopped();
-			g_active_server = nullptr;
+			while (!g_stop_requested && server->IsRunning()) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+			server->Stop();
 			return 0;
 		}
 

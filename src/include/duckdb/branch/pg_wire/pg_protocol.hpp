@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/branch/net/tcp_socket.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -57,28 +58,20 @@ struct PgMessage {
 };
 
 //! Cross-platform RAII TCP socket for PG Wire v3 client & server.
-class PgSocket {
+class PgSocket : public TcpSocket {
 public:
-	PgSocket();
-	explicit PgSocket(intptr_t native_fd);
+	PgSocket() = default;
+	explicit PgSocket(intptr_t native_fd) : TcpSocket(native_fd) {
+	}
+	explicit PgSocket(TcpSocket &&base) noexcept : TcpSocket(std::move(base)) {
+	}
 	PgSocket(const PgSocket &) = delete;
 	PgSocket &operator=(const PgSocket &) = delete;
-	PgSocket(PgSocket &&other) noexcept;
-	PgSocket &operator=(PgSocket &&other) noexcept;
-	~PgSocket();
+	PgSocket(PgSocket &&other) noexcept = default;
+	PgSocket &operator=(PgSocket &&other) noexcept = default;
+	~PgSocket() override = default;
 
-	static void EnsureNetworkInitialized();
 	static PgSocket Connect(const string &host, uint16_t port);
-
-	bool IsValid() const;
-	void Close();
-	intptr_t NativeHandle() const {
-		return fd;
-	}
-
-	void SendAll(const void *data, idx_t len);
-	void RecvExact(void *data, idx_t len);
-	bool TryRecvExact(void *data, idx_t len);
 
 	//! Sends a standard PG v3 message (1-byte type + 4-byte length + payload).
 	void SendPgMessage(char type, const vector<uint8_t> &payload);
@@ -86,9 +79,6 @@ public:
 	void SendStartupPacket(const vector<uint8_t> &payload);
 	//! Receives a standard PG v3 backend/frontend message.
 	PgMessage RecvPgMessage();
-
-private:
-	intptr_t fd;
 };
 
 //! Big-endian wire helpers shared by PG client & PG Wire server.

@@ -5,6 +5,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "test_helpers.hpp"
 
+#include <chrono>
+
 using namespace duckdb;
 
 TEST_CASE("M4: Graft PG Wire v3 Server multi-session branch isolation, startup branch, and Extended Query",
@@ -156,8 +158,20 @@ TEST_CASE("M4: Graft PG Wire v3 Server multi-session branch isolation, startup b
 		REQUIRE(diff_rows.rows.size() == 1);
 		REQUIRE(diff_rows.rows[0].values[0] == "MODIFIED");
 
-		client_main.Close();
+		// 5. INSERT ... RETURNING produces rows rather than affected_rows only.
+		auto ret_rows = client_main.Query("INSERT INTO items VALUES (3, 'cookie', 5.0) RETURNING id, name;");
+		REQUIRE(ret_rows.rows.size() == 1);
+		REQUIRE(ret_rows.rows[0].values[0] == "3");
+		REQUIRE(ret_rows.rows[0].values[1] == "cookie");
+
+		// 6. Stop() returns promptly even while an idle client socket remains connected.
+		auto stop_start = std::chrono::steady_clock::now();
 		server.Stop();
+		auto stop_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - stop_start)
+		        .count();
+		REQUIRE(stop_ms < 2000);
+		client_main.Close();
 	}
 
 	TestDeleteFile(db_path);

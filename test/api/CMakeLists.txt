@@ -98,7 +98,10 @@ set(TEST_API_OBJECTS
     test_data_table_scan_without_row_groups.cpp
     test_pg_overlay.cpp
     test_pg_diff_merge_push.cpp
-    test_graft_pg_server.cpp)
+    test_graft_pg_server.cpp
+    test_mysql_overlay.cpp
+    test_mysql_diff_merge_push.cpp
+    test_graft_mysql_server.cpp)
 
 if(NOT WIN32)
   set(TEST_API_OBJECTS ${TEST_API_OBJECTS} test_read_only.cpp)

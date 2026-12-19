@@ -192,9 +192,14 @@ private:
 		}
 
 		// 3. Execute real SQL (BEGIN / COMMIT / ROLLBACK / SELECT / INSERT / UPDATE / DELETE / ALTER) against
-		// backing_db.
+		// backing_db (stripping PG-only FOR UPDATE locking suffix which DuckDB does not parse).
+		string exec_sql = sql;
+		auto upper_exec = StringUtil::Upper(exec_sql);
+		if (StringUtil::EndsWith(upper_exec, " FOR UPDATE")) {
+			exec_sql = exec_sql.substr(0, exec_sql.size() - 11);
+		}
 		lock_guard<mutex> guard(db_lock);
-		auto res = session_con.Query(sql);
+		auto res = session_con.Query(exec_sql);
 		if (res->HasError()) {
 			SendErrorResponse(client, res->GetError());
 			SendReadyForQuery(client);
@@ -440,6 +445,11 @@ TEST_CASE("M3: Fast DIFF, LCA 3-Way MERGE with conflicts, EXPORT PATCH, and OCC 
 		auto c_now_72 = con.Query("SELECT price FROM products WHERE id = 1;");
 		REQUIRE_NO_FAIL(*c_now_72);
 		REQUIRE(CHECK_COLUMN(c_now_72, 0, {72.0}));
+
+		// 7a. Cross-engine PUSH target mismatch must be rejected cleanly before touching any upstream.
+		auto wrong_engine_push = con.Query("PUSH BRANCH main TO 'mysql://root:pw@127.0.0.1:3306/demo';");
+		REQUIRE(wrong_engine_push->HasError());
+		REQUIRE(StringUtil::Contains(wrong_engine_push->GetError(), "Cannot PUSH"));
 
 		// 7. OCC Conflict Detection during PUSH BRANCH:
 		// Simulate concurrent upstream modification on id=1 (100.0 -> 999.0) before pushing main.

@@ -5,11 +5,18 @@ add_library_unity(
   branch_manager.cpp
   branch_functions.cpp
   branch_diff_merge.cpp
+  net/tcp_socket.cpp
+  upstream/upstream_client.cpp
   pg_wire/pg_protocol.cpp
   pg_wire/pg_client.cpp
+  mysql_wire/mysql_protocol.cpp
+  mysql_wire/mysql_client.cpp
   pg_overlay/pg_overlay.cpp
   pg_overlay/pg_overlay_dml.cpp
-  server/pg_wire_server.cpp)
+  server/session_runner.cpp
+  server/graft_server_base.cpp
+  server/pg_wire_server.cpp
+  server/mysql_wire_server.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_branch>
     PARENT_SCOPE)

@@ -2,7 +2,7 @@
 
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
-#include "duckdb/branch/pg_wire/pg_client.hpp"
+#include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -11,6 +11,7 @@
 #include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -230,7 +231,7 @@ static EffectiveDeltaState GetEffectiveDelta(const PgOverlayDeltaMap &map, const
 	return res;
 }
 
-static string FormatColumnDefaultSql(const ColumnDefinition &col) {
+static string FormatLocalDuckDefaultSql(const ColumnDefinition &col) {
 	if (!col.HasDefaultValue()) {
 		return "";
 	}
@@ -238,36 +239,37 @@ static string FormatColumnDefaultSql(const ColumnDefinition &col) {
 	if (def_expr.GetExpressionClass() == ExpressionClass::CONSTANT) {
 		auto val = def_expr.Cast<ConstantExpression>().GetLiteral().ToValue();
 		auto typed = val.IsNull() ? Value(col.Type()) : val.DefaultCastAs(col.Type());
-		return " DEFAULT " + PgWireCodec::FormatPgLiteral(typed);
+		return " DEFAULT " + typed.ToSQLString();
 	}
 	return "";
 }
 
-static string BuildPkWhereClause(const vector<string> &pk_cols, const unordered_map<string, Value> &row_vals) {
+static string BuildPkWhereClause(const UpstreamDialect &dialect, const vector<string> &pk_cols,
+                                 const unordered_map<string, Value> &row_vals) {
 	vector<string> parts;
 	parts.reserve(pk_cols.size());
 	for (auto &pk : pk_cols) {
 		auto it = row_vals.find(pk);
 		if (it == row_vals.end() || it->second.IsNull()) {
-			parts.push_back(PgWireCodec::QuotePgIdent(pk) + " IS NULL");
+			parts.push_back(dialect.QuoteIdent(pk) + " IS NULL");
 		} else {
-			parts.push_back(PgWireCodec::QuotePgIdent(pk) + " = " + PgWireCodec::FormatPgLiteral(it->second));
+			parts.push_back(dialect.QuoteIdent(pk) + " = " + dialect.FormatLiteral(it->second));
 		}
 	}
 	return StringUtil::Join(parts, " AND ");
 }
 
-static string BuildOccWhereClause(const vector<string> &pk_cols, const vector<string> &pg_cols,
-                                  const unordered_map<string, Value> &base_vals) {
+static string BuildOccWhereClause(const UpstreamDialect &dialect, const vector<string> &pk_cols,
+                                  const vector<string> &pg_cols, const unordered_map<string, Value> &base_vals) {
 	vector<string> parts;
 	unordered_set<string> emitted;
 	for (auto &pk : pk_cols) {
 		emitted.insert(pk);
 		auto it = base_vals.find(pk);
 		if (it == base_vals.end() || it->second.IsNull()) {
-			parts.push_back(PgWireCodec::QuotePgIdent(pk) + " IS NULL");
+			parts.push_back(dialect.QuoteIdent(pk) + " IS NULL");
 		} else {
-			parts.push_back(PgWireCodec::QuotePgIdent(pk) + " = " + PgWireCodec::FormatPgLiteral(it->second));
+			parts.push_back(dialect.QuoteIdent(pk) + " = " + dialect.FormatLiteral(it->second));
 		}
 	}
 	for (auto &col : pg_cols) {
@@ -279,29 +281,22 @@ static string BuildOccWhereClause(const vector<string> &pk_cols, const vector<st
 			continue;
 		}
 		if (it->second.IsNull()) {
-			parts.push_back(PgWireCodec::QuotePgIdent(col) + " IS NULL");
+			parts.push_back(dialect.QuoteIdent(col) + " IS NULL");
 		} else {
-			parts.push_back(PgWireCodec::QuotePgIdent(col) + " = " + PgWireCodec::FormatPgLiteral(it->second));
+			parts.push_back(dialect.QuoteIdent(col) + " = " + dialect.FormatLiteral(it->second));
 		}
 	}
 	return StringUtil::Join(parts, " AND ");
 }
 
-static unordered_map<string, Value> ParseSinglePgRow(const PgQueryResult &res, const ColumnList &columns) {
+static unordered_map<string, Value> ParseSingleUpstreamRow(const UpstreamDialect &dialect,
+                                                           const UpstreamQueryResult &res, const ColumnList &columns) {
 	unordered_map<string, Value> row_vals;
 	if (res.rows.empty()) {
 		return row_vals;
 	}
-	auto &pg_row = res.rows[0];
-	for (idx_t c = 0; c < res.columns.size() && c < pg_row.values.size(); c++) {
-		const auto &cname = res.columns[c].name;
-		LogicalType target_type = res.columns[c].duck_type;
-		if (columns.ColumnExists(Identifier(cname))) {
-			target_type = columns.GetColumn(Identifier(cname)).Type();
-		}
-		row_vals[cname] =
-		    pg_row.is_null[c] ? Value(target_type) : PgWireCodec::ParsePgTextValue(pg_row.values[c], target_type);
-	}
+	auto col_map = PgOverlayHelpers::MapUpstreamColumns(res, columns);
+	PgOverlayHelpers::ParseUpstreamRow(dialect, res, col_map, res.rows[0], row_vals);
 	return row_vals;
 }
 
@@ -562,9 +557,9 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 		for (auto &tcol : theirs_tbl.GetColumns().Physical()) {
 			const auto &cname = tcol.Name().GetIdentifierName();
 			if (!ours_cols.ColumnExists(Identifier(cname))) {
-				string ddl = StringUtil::Format("ALTER TABLE \"main\".%s ADD COLUMN %s %s%s;",
-				                                PgWireCodec::QuotePgIdent(tname), PgWireCodec::QuotePgIdent(cname),
-				                                tcol.Type().ToString(), FormatColumnDefaultSql(tcol));
+				string ddl = StringUtil::Format(
+				    "ALTER TABLE \"main\".%s ADD COLUMN %s %s%s;", SQLQuotedIdentifier::ToString(tname),
+				    SQLQuotedIdentifier::ToString(cname), tcol.Type().ToString(), FormatLocalDuckDefaultSql(tcol));
 				planned_ddl.push_back(std::move(ddl));
 			}
 		}
@@ -679,7 +674,7 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 	// Apply planned DDL and delta records atomically via an internal connection so context stays clean for checkpoint.
 	if (!planned_ddl.empty() || !planned_writes.empty()) {
 		Connection merge_conn(Connection::CreateInternal(db.GetDatabase()));
-		auto q_use = merge_conn.Query("USE " + PgWireCodec::QuotePgIdent(db.GetName().GetIdentifierName()) + ";");
+		auto q_use = merge_conn.Query("USE " + SQLQuotedIdentifier::ToString(db.GetName().GetIdentifierName()) + ";");
 		if (q_use->HasError()) {
 			throw InternalException("Merge failed to select database \"%s\": %s", db.GetName().GetIdentifierName(),
 			                        q_use->GetError());
@@ -751,7 +746,11 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 	auto from_tables = ListMainTables(*from_cat.catalog, from_cat.scan_context);
 	auto to_tables = ListMainTables(*to_cat.catalog, to_cat.scan_context);
 
-	vector<BranchPatchStatement> body_stmts;
+	vector<BranchPatchStatement> ddl_stmts;
+	vector<BranchPatchStatement> dml_stmts;
+	bool has_engine = false;
+	UpstreamEngineType patch_engine = UpstreamEngineType::POSTGRES;
+
 	std::set<string> target_names;
 	for (auto &kv : to_tables) {
 		target_names.insert(kv.first);
@@ -766,9 +765,13 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 			continue;
 		}
 		auto cfg = PgOverlayHelpers::ParseConfig(to_tbl);
-		string qualified_pg = PgWireCodec::QuotePgIdent(cfg.pg_schema) + "." + PgWireCodec::QuotePgIdent(cfg.pg_table);
+		const auto &dialect = UpstreamFactory::GetDialect(cfg.engine);
+		string qualified_tbl = dialect.QualifyTable(cfg.pg_schema, cfg.pg_table);
 
-		// 1. Schema evolution DDL for columns added beyond the mounted PG columns.
+		vector<BranchPatchStatement> table_ddls;
+		vector<BranchPatchStatement> table_dmls;
+
+		// 1. Schema evolution DDL for columns added beyond the mounted upstream columns.
 		unordered_set<string> pg_col_set(cfg.pg_columns.begin(), cfg.pg_columns.end());
 		unordered_set<string> from_col_set;
 		auto fit = from_tables.find(tname);
@@ -785,10 +788,8 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 				BranchPatchStatement stmt;
 				stmt.table_name = tname;
 				stmt.stmt_type = "DDL";
-				stmt.sql = StringUtil::Format(
-				    "ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s%s;", qualified_pg, PgWireCodec::QuotePgIdent(cname),
-				    PgWireCodec::DuckTypeToPgSqlType(col.Type()), FormatColumnDefaultSql(col));
-				body_stmts.push_back(std::move(stmt));
+				stmt.sql = dialect.BuildAddColumnDdl(cfg.pg_schema, cfg.pg_table, col, true) + ";";
+				table_ddls.push_back(std::move(stmt));
 			}
 		}
 
@@ -813,12 +814,12 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 					continue;
 				}
 				auto base_vals = PgOverlayHelpers::DeserializeRowJson(ts.orig_base_json, columns);
-				string where_sql = BuildOccWhereClause(cfg.pk_columns, cfg.pg_columns, base_vals);
+				string where_sql = BuildOccWhereClause(dialect, cfg.pk_columns, cfg.pg_columns, base_vals);
 				BranchPatchStatement stmt;
 				stmt.table_name = tname;
 				stmt.stmt_type = "DELETE";
-				stmt.sql = StringUtil::Format("DELETE FROM %s WHERE %s;", qualified_pg, where_sql);
-				body_stmts.push_back(std::move(stmt));
+				stmt.sql = StringUtil::Format("DELETE FROM %s WHERE %s;", qualified_tbl, where_sql);
+				table_dmls.push_back(std::move(stmt));
 			} else if (ts.orig_base_hash.empty()) {
 				// Pure local INSERT.
 				auto row_vals = PgOverlayHelpers::DeserializeRowJson(ts.row_json, columns);
@@ -829,17 +830,17 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 					if (vit == row_vals.end()) {
 						continue;
 					}
-					cols_sql.push_back(PgWireCodec::QuotePgIdent(cname));
-					vals_sql.push_back(PgWireCodec::FormatPgLiteral(vit->second));
+					cols_sql.push_back(dialect.QuoteIdent(cname));
+					vals_sql.push_back(dialect.FormatLiteral(vit->second));
 				}
 				BranchPatchStatement stmt;
 				stmt.table_name = tname;
 				stmt.stmt_type = "INSERT";
-				stmt.sql = StringUtil::Format("INSERT INTO %s (%s) VALUES (%s);", qualified_pg,
+				stmt.sql = StringUtil::Format("INSERT INTO %s (%s) VALUES (%s);", qualified_tbl,
 				                              StringUtil::Join(cols_sql, ", "), StringUtil::Join(vals_sql, ", "));
-				body_stmts.push_back(std::move(stmt));
+				table_dmls.push_back(std::move(stmt));
 			} else {
-				// UPDATE of an existing PG row with full OCC WHERE guard.
+				// UPDATE of an existing upstream row with full OCC WHERE guard.
 				auto new_vals = PgOverlayHelpers::DeserializeRowJson(ts.row_json, columns);
 				auto base_vals = ts.orig_base_json.empty()
 				                     ? new_vals
@@ -853,39 +854,80 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 					if (vit == new_vals.end()) {
 						continue;
 					}
-					set_parts.push_back(PgWireCodec::QuotePgIdent(cname) + " = " +
-					                    PgWireCodec::FormatPgLiteral(vit->second));
+					set_parts.push_back(dialect.QuoteIdent(cname) + " = " + dialect.FormatLiteral(vit->second));
 				}
 				if (set_parts.empty()) {
 					continue;
 				}
-				string where_sql = BuildOccWhereClause(cfg.pk_columns, cfg.pg_columns, base_vals);
+				string where_sql = BuildOccWhereClause(dialect, cfg.pk_columns, cfg.pg_columns, base_vals);
 				BranchPatchStatement stmt;
 				stmt.table_name = tname;
 				stmt.stmt_type = "UPDATE";
-				stmt.sql = StringUtil::Format("UPDATE %s SET %s WHERE %s;", qualified_pg,
+				stmt.sql = StringUtil::Format("UPDATE %s SET %s WHERE %s;", qualified_tbl,
 				                              StringUtil::Join(set_parts, ", "), where_sql);
-				body_stmts.push_back(std::move(stmt));
+				table_dmls.push_back(std::move(stmt));
 			}
+		}
+
+		if (table_ddls.empty() && table_dmls.empty()) {
+			continue;
+		}
+		if (!has_engine) {
+			has_engine = true;
+			patch_engine = cfg.engine;
+		} else if (patch_engine != cfg.engine) {
+			throw InvalidInputException(
+			    "Cannot EXPORT PATCH across multiple upstream engines (%s and %s) in a single script; specify a TABLE "
+			    "filter",
+			    UpstreamFactory::GetDialect(patch_engine).EngineName(), dialect.EngineName());
+		}
+		for (auto &s : table_ddls) {
+			ddl_stmts.push_back(std::move(s));
+		}
+		for (auto &s : table_dmls) {
+			dml_stmts.push_back(std::move(s));
 		}
 	}
 
 	vector<BranchPatchStatement> out;
-	if (body_stmts.empty()) {
+	if (!has_engine || (ddl_stmts.empty() && dml_stmts.empty())) {
 		return out;
 	}
+	const auto &patch_dialect = UpstreamFactory::GetDialect(patch_engine);
+	string begin_tx_sql = patch_dialect.BeginTransactionSql() + ";";
 	idx_t seq = 1;
-	out.push_back({seq++, "", "TX", "BEGIN;"});
-	for (auto &s : body_stmts) {
+	if (patch_dialect.SupportsTransactionalDdl()) {
+		out.push_back({seq++, "", "TX", begin_tx_sql});
+		for (auto &s : ddl_stmts) {
+			s.seq = seq++;
+			out.push_back(std::move(s));
+		}
+		for (auto &s : dml_stmts) {
+			s.seq = seq++;
+			out.push_back(std::move(s));
+		}
+		out.push_back({seq++, "", "TX", "COMMIT;"});
+		return out;
+	}
+
+	// Non-transactional DDL engines (MySQL): emit DDL before START TRANSACTION to avoid implicit commits mid-TX.
+	for (auto &s : ddl_stmts) {
 		s.seq = seq++;
 		out.push_back(std::move(s));
 	}
-	out.push_back({seq++, "", "TX", "COMMIT;"});
+	if (!dml_stmts.empty()) {
+		out.push_back({seq++, "", "TX", begin_tx_sql});
+		for (auto &s : dml_stmts) {
+			s.seq = seq++;
+			out.push_back(std::move(s));
+		}
+		out.push_back({seq++, "", "TX", "COMMIT;"});
+	}
 	return out;
 }
 
 //===--------------------------------------------------------------------===//
-// PUSH BRANCH <branch_ref> TO PG [USING '<conn_str>'] [TABLE '<tbl>']
+// PUSH BRANCH <branch_ref> [TO '<conn_str>'] [TABLE '<tbl>']
 //===--------------------------------------------------------------------===//
 vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientContext &context, const string &branch_ref,
                                                                      const string &write_conn_override,
@@ -894,16 +936,35 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 	auto target_cat = ResolveCatalogForRef(context, storage, branch_ref);
 	auto tables = ListMainTables(*target_cat.catalog, target_cat.scan_context);
 
+	if (!write_conn_override.empty()) {
+		UpstreamFactory::ValidateUriScheme(write_conn_override);
+	}
+	auto override_engine =
+	    write_conn_override.empty() ? UpstreamEngineType::POSTGRES : DetectEngineTypeFromUri(write_conn_override);
+
+	enum class PlannedDmlKind : uint8_t { INSERT, UPDATE, DELETE_ROW };
+	struct PlannedDdlCol {
+		string col_name;
+		string sql;
+	};
+	struct PlannedDmlOp {
+		PlannedDmlKind kind;
+		string pk;
+		string orig_base_hash;
+		string pk_where;
+		unordered_map<string, Value> row_vals;
+	};
 	struct PushWorkItem {
 		string table_name;
 		PgOverlayTableConfig cfg;
 		optional_ptr<DuckTableEntry> table;
-		vector<string> ddl_stmts;
+		vector<PlannedDdlCol> ddl_cols;
 		vector<string> active_cols;
-		PgOverlayDeltaMap delta_map;
+		vector<PlannedDmlOp> dml_ops;
 	};
-	vector<PushWorkItem> items;
-	string chosen_conn_str = write_conn_override;
+
+	vector<string> conn_order;
+	unordered_map<string, vector<PushWorkItem>> groups;
 
 	std::set<string> sorted_names;
 	for (auto &kv : tables) {
@@ -919,185 +980,266 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 			continue;
 		}
 		auto cfg = PgOverlayHelpers::ParseConfig(tbl);
-		if (chosen_conn_str.empty()) {
-			chosen_conn_str = cfg.conn_str;
-		}
+		const auto &item_dialect = UpstreamFactory::GetDialect(cfg.engine);
 		auto delta = PgOverlayHelpers::ReadDeltaMap(*target_cat.catalog, target_cat.scan_context, tname);
+		auto &columns = tbl.GetColumns();
 
 		PushWorkItem item;
 		item.table_name = tname;
 		item.cfg = cfg;
 		item.table = &tbl;
-		item.delta_map = std::move(delta);
 
-		string qualified_pg = PgWireCodec::QuotePgIdent(cfg.pg_schema) + "." + PgWireCodec::QuotePgIdent(cfg.pg_table);
 		unordered_set<string> pg_col_set(cfg.pg_columns.begin(), cfg.pg_columns.end());
-		for (auto &col : tbl.GetColumns().Physical()) {
+		for (auto &col : columns.Physical()) {
 			const auto &cname = col.Name().GetIdentifierName();
 			item.active_cols.push_back(cname);
 			if (!pg_col_set.count(cname)) {
-				item.ddl_stmts.push_back(StringUtil::Format(
-				    "ALTER TABLE %s ADD COLUMN IF NOT EXISTS %s %s%s", qualified_pg, PgWireCodec::QuotePgIdent(cname),
-				    PgWireCodec::DuckTypeToPgSqlType(col.Type()), FormatColumnDefaultSql(col)));
+				PlannedDdlCol pd;
+				pd.col_name = cname;
+				pd.sql = item_dialect.BuildAddColumnDdl(cfg.pg_schema, cfg.pg_table, col, true);
+				item.ddl_cols.push_back(std::move(pd));
 			}
 		}
 
-		bool has_effective_dml = false;
-		for (auto &pk : item.delta_map.insertion_order) {
-			if (GetEffectiveDelta(item.delta_map, pk).kind != EffectiveDeltaKind::UNCHANGED) {
-				has_effective_dml = true;
-				break;
+		for (auto &pk : delta.insertion_order) {
+			auto st = GetEffectiveDelta(delta, pk);
+			if (st.kind == EffectiveDeltaKind::UNCHANGED) {
+				continue;
 			}
-		}
-		if (has_effective_dml || !item.ddl_stmts.empty()) {
-			if (has_effective_dml && !cfg.HasPrimaryKey()) {
-				throw InvalidInputException("Cannot PUSH PG overlay table \"%s\" without a PRIMARY KEY", tname);
+			if (!cfg.HasPrimaryKey()) {
+				throw InvalidInputException("Cannot PUSH overlay table \"%s\" without a PRIMARY KEY", tname);
 			}
-			items.push_back(std::move(item));
+			PlannedDmlOp op;
+			op.pk = pk;
+			op.orig_base_hash = st.orig_base_hash;
+			if (st.kind == EffectiveDeltaKind::DELETED) {
+				op.kind = PlannedDmlKind::DELETE_ROW;
+				op.row_vals = PgOverlayHelpers::DeserializeRowJson(st.orig_base_json, columns);
+				op.pk_where = BuildPkWhereClause(item_dialect, cfg.pk_columns, op.row_vals);
+			} else if (st.orig_base_hash.empty()) {
+				op.kind = PlannedDmlKind::INSERT;
+				op.row_vals = PgOverlayHelpers::DeserializeRowJson(st.row_json, columns);
+				op.pk_where = BuildPkWhereClause(item_dialect, cfg.pk_columns, op.row_vals);
+			} else {
+				op.kind = PlannedDmlKind::UPDATE;
+				op.row_vals = PgOverlayHelpers::DeserializeRowJson(st.row_json, columns);
+				auto base_vals = st.orig_base_json.empty()
+				                     ? op.row_vals
+				                     : PgOverlayHelpers::DeserializeRowJson(st.orig_base_json, columns);
+				op.pk_where = BuildPkWhereClause(item_dialect, cfg.pk_columns, base_vals);
+			}
+			item.dml_ops.push_back(std::move(op));
 		}
+
+		if (item.dml_ops.empty() && item.ddl_cols.empty()) {
+			continue;
+		}
+		if (!write_conn_override.empty() && override_engine != cfg.engine) {
+			throw InvalidInputException(
+			    "Cannot PUSH %s overlay table \"%s\" to %s target URI; specify a matching URI or TABLE filter",
+			    item_dialect.EngineName(), tname, UpstreamFactory::GetDialect(override_engine).EngineName());
+		}
+
+		string target_conn = write_conn_override.empty() ? cfg.conn_str : write_conn_override;
+		if (groups.find(target_conn) == groups.end()) {
+			conn_order.push_back(target_conn);
+		}
+		groups[target_conn].push_back(std::move(item));
 	}
 
 	vector<BranchPushTableResult> results;
-	if (items.empty()) {
+	if (conn_order.empty()) {
 		return results;
 	}
 
-	auto params = PgConnectionParams::Parse(chosen_conn_str);
-	PgClient client(params);
-	client.Connect();
-	client.Query("BEGIN");
+	for (auto &target_conn : conn_order) {
+		auto &items = groups.at(target_conn);
+		auto client = UpstreamFactory::CreateClient(target_conn);
+		const auto &dialect = client->Dialect();
+		client->Connect();
 
-	try {
-		for (auto &item : items) {
+		auto build_select_list = [&](const vector<string> &cols) {
+			vector<string> quoted;
+			quoted.reserve(cols.size());
+			for (auto &c : cols) {
+				quoted.push_back(dialect.QuoteIdent(c));
+			}
+			return StringUtil::Join(quoted, ", ");
+		};
+
+		auto verify_occ_op = [&](const PushWorkItem &item, const string &qualified_tbl, const string &select_list,
+		                         const PlannedDmlOp &op, const string &lock_suffix) {
 			auto &cfg = item.cfg;
 			auto &columns = item.table->GetColumns();
-			string qualified_pg =
-			    PgWireCodec::QuotePgIdent(cfg.pg_schema) + "." + PgWireCodec::QuotePgIdent(cfg.pg_table);
-
-			BranchPushTableResult res;
-			res.table_name = item.table_name;
-
-			// 1. Apply schema evolution DDL first.
-			for (auto &ddl : item.ddl_stmts) {
-				client.Query(ddl);
-				res.ddl_statements++;
+			auto live_res = client->Query(StringUtil::Format("SELECT %s FROM %s WHERE %s%s", select_list, qualified_tbl,
+			                                                 op.pk_where, lock_suffix));
+			if (op.kind == PlannedDmlKind::INSERT) {
+				if (!live_res.rows.empty()) {
+					throw TransactionException(
+					    "OCC conflict pushing INSERT on \"%s\" (pk=%s): primary key already exists upstream in %s",
+					    item.table_name, op.pk, dialect.EngineName());
+				}
+				return;
 			}
-
-			// Build SELECT column list for live OCC hash verification.
-			vector<string> quoted_pg_cols;
-			for (auto &c : cfg.pg_columns) {
-				quoted_pg_cols.push_back(PgWireCodec::QuotePgIdent(c));
+			const char *op_name = op.kind == PlannedDmlKind::DELETE_ROW ? "DELETE" : "UPDATE";
+			if (live_res.rows.empty()) {
+				throw TransactionException("OCC conflict pushing %s on \"%s\" (pk=%s): row was deleted upstream in %s",
+				                           op_name, item.table_name, op.pk, dialect.EngineName());
 			}
-			string pg_select_list = StringUtil::Join(quoted_pg_cols, ", ");
+			auto live_vals = ParseSingleUpstreamRow(dialect, live_res, columns);
+			auto live_hash = PgOverlayHelpers::ComputeRowHash(cfg.pg_columns, live_vals);
+			if (!op.orig_base_hash.empty() && live_hash != op.orig_base_hash) {
+				throw TransactionException(
+				    "OCC conflict pushing %s on \"%s\" (pk=%s): row was concurrently modified upstream in %s", op_name,
+				    item.table_name, op.pk, dialect.EngineName());
+			}
+		};
+
+		auto apply_dml_for_item = [&](const PushWorkItem &item, BranchPushTableResult &res, const string &lock_suffix) {
+			auto &cfg = item.cfg;
+			string qualified_tbl = dialect.QualifyTable(cfg.pg_schema, cfg.pg_table);
+			string select_list = build_select_list(cfg.pg_columns);
 			unordered_set<string> pk_set(cfg.pk_columns.begin(), cfg.pk_columns.end());
 
-			// 2. Verify OCC and apply each net delta record inside the PG transaction.
-			for (auto &pk : item.delta_map.insertion_order) {
-				auto st = GetEffectiveDelta(item.delta_map, pk);
-				if (st.kind == EffectiveDeltaKind::UNCHANGED) {
-					continue;
-				}
-				if (st.kind == EffectiveDeltaKind::DELETED) {
-					auto base_vals = PgOverlayHelpers::DeserializeRowJson(st.orig_base_json, columns);
-					string pk_where = BuildPkWhereClause(cfg.pk_columns, base_vals);
+			for (auto &op : item.dml_ops) {
+				verify_occ_op(item, qualified_tbl, select_list, op, lock_suffix);
 
-					// OCC check: ensure row still exists and matches orig_base_hash in upstream PG.
-					auto live_res = client.Query(
-					    StringUtil::Format("SELECT %s FROM %s WHERE %s", pg_select_list, qualified_pg, pk_where));
-					if (live_res.rows.empty()) {
-						throw TransactionException(
-						    "OCC conflict pushing DELETE on \"%s\" (pk=%s): row was already deleted upstream in PG",
-						    item.table_name, pk);
-					}
-					auto live_vals = ParseSinglePgRow(live_res, columns);
-					auto live_hash = PgOverlayHelpers::ComputeRowHash(cfg.pg_columns, live_vals);
-					if (!st.orig_base_hash.empty() && live_hash != st.orig_base_hash) {
-						throw TransactionException("OCC conflict pushing DELETE on \"%s\" (pk=%s): row was "
-						                           "concurrently modified upstream in PG",
-						                           item.table_name, pk);
-					}
-
-					client.Query(StringUtil::Format("DELETE FROM %s WHERE %s", qualified_pg, pk_where));
+				if (op.kind == PlannedDmlKind::DELETE_ROW) {
+					client->Query(StringUtil::Format("DELETE FROM %s WHERE %s", qualified_tbl, op.pk_where));
 					res.deleted_rows++;
-				} else if (st.orig_base_hash.empty()) {
-					// Pure local INSERT: verify PK does not already exist upstream.
-					auto row_vals = PgOverlayHelpers::DeserializeRowJson(st.row_json, columns);
-					string pk_where = BuildPkWhereClause(cfg.pk_columns, row_vals);
-					auto exist_res = client.Query(
-					    StringUtil::Format("SELECT %s FROM %s WHERE %s", pg_select_list, qualified_pg, pk_where));
-					if (!exist_res.rows.empty()) {
-						throw TransactionException(
-						    "OCC conflict pushing INSERT on \"%s\" (pk=%s): primary key already exists upstream in PG",
-						    item.table_name, pk);
-					}
-
+				} else if (op.kind == PlannedDmlKind::INSERT) {
 					vector<string> cols_sql;
 					vector<string> vals_sql;
 					for (auto &cname : item.active_cols) {
-						auto vit = row_vals.find(cname);
-						if (vit == row_vals.end()) {
+						auto vit = op.row_vals.find(cname);
+						if (vit == op.row_vals.end()) {
 							continue;
 						}
-						cols_sql.push_back(PgWireCodec::QuotePgIdent(cname));
-						vals_sql.push_back(PgWireCodec::FormatPgLiteral(vit->second));
+						cols_sql.push_back(dialect.QuoteIdent(cname));
+						vals_sql.push_back(dialect.FormatLiteral(vit->second));
 					}
-					client.Query(StringUtil::Format("INSERT INTO %s (%s) VALUES (%s)", qualified_pg,
-					                                StringUtil::Join(cols_sql, ", "),
-					                                StringUtil::Join(vals_sql, ", ")));
+					client->Query(StringUtil::Format("INSERT INTO %s (%s) VALUES (%s)", qualified_tbl,
+					                                 StringUtil::Join(cols_sql, ", "),
+					                                 StringUtil::Join(vals_sql, ", ")));
 					res.inserted_rows++;
 				} else {
-					// UPDATE of existing PG row: verify live hash matches orig_base_hash.
-					auto new_vals = PgOverlayHelpers::DeserializeRowJson(st.row_json, columns);
-					auto base_vals = st.orig_base_json.empty()
-					                     ? new_vals
-					                     : PgOverlayHelpers::DeserializeRowJson(st.orig_base_json, columns);
-					string pk_where = BuildPkWhereClause(cfg.pk_columns, base_vals);
-
-					auto live_res = client.Query(
-					    StringUtil::Format("SELECT %s FROM %s WHERE %s", pg_select_list, qualified_pg, pk_where));
-					if (live_res.rows.empty()) {
-						throw TransactionException(
-						    "OCC conflict pushing UPDATE on \"%s\" (pk=%s): row was deleted upstream in PG",
-						    item.table_name, pk);
-					}
-					auto live_vals = ParseSinglePgRow(live_res, columns);
-					auto live_hash = PgOverlayHelpers::ComputeRowHash(cfg.pg_columns, live_vals);
-					if (live_hash != st.orig_base_hash) {
-						throw TransactionException("OCC conflict pushing UPDATE on \"%s\" (pk=%s): row was "
-						                           "concurrently modified upstream in PG",
-						                           item.table_name, pk);
-					}
-
 					vector<string> set_parts;
 					for (auto &cname : item.active_cols) {
 						if (pk_set.count(cname)) {
 							continue;
 						}
-						auto vit = new_vals.find(cname);
-						if (vit == new_vals.end()) {
+						auto vit = op.row_vals.find(cname);
+						if (vit == op.row_vals.end()) {
 							continue;
 						}
-						set_parts.push_back(PgWireCodec::QuotePgIdent(cname) + " = " +
-						                    PgWireCodec::FormatPgLiteral(vit->second));
+						set_parts.push_back(dialect.QuoteIdent(cname) + " = " + dialect.FormatLiteral(vit->second));
 					}
 					if (!set_parts.empty()) {
-						client.Query(StringUtil::Format("UPDATE %s SET %s WHERE %s", qualified_pg,
-						                                StringUtil::Join(set_parts, ", "), pk_where));
+						client->Query(StringUtil::Format("UPDATE %s SET %s WHERE %s", qualified_tbl,
+						                                 StringUtil::Join(set_parts, ", "), op.pk_where));
 						res.updated_rows++;
 					}
 				}
 			}
+		};
 
-			res.status = "PUSHED";
-			results.push_back(std::move(res));
+		if (dialect.SupportsTransactionalDdl()) {
+			// Transactional DDL (PostgreSQL): execute DDL + OCC-checked DML in one atomic transaction.
+			client->Query(dialect.BeginTransactionSql());
+			vector<BranchPushTableResult> group_results;
+			try {
+				for (auto &item : items) {
+					BranchPushTableResult res;
+					res.table_name = item.table_name;
+					for (auto &ddl : item.ddl_cols) {
+						client->Query(ddl.sql);
+						res.ddl_statements++;
+					}
+					apply_dml_for_item(item, res, dialect.SelectForUpdateSuffix());
+					res.status = "PUSHED";
+					group_results.push_back(std::move(res));
+				}
+				client->Query(dialect.CommitTransactionSql());
+			} catch (...) {
+				try {
+					client->Query(dialect.RollbackTransactionSql());
+				} catch (...) {
+					// Best-effort rollback on connection/transaction error.
+				}
+				throw;
+			}
+			for (auto &r : group_results) {
+				results.push_back(std::move(r));
+			}
+		} else {
+			// Non-transactional DDL (MySQL):
+			// 1. Filter idempotent DDL via ColumnExists.
+			// 2. Run a complete pre-flight OCC check BEFORE executing any DDL so conflicts never mutate upstream
+			// schema.
+			// 3. Apply DDL, then run all DML inside START TRANSACTION with SELECT ... FOR UPDATE secondary OCC checks.
+			vector<vector<PlannedDdlCol>> filtered_ddls(items.size());
+			bool has_any_ddl = false;
+			for (idx_t i = 0; i < items.size(); i++) {
+				for (auto &ddl : items[i].ddl_cols) {
+					if (!client->ColumnExists(items[i].cfg.pg_schema, items[i].cfg.pg_table, ddl.col_name)) {
+						filtered_ddls[i].push_back(ddl);
+						has_any_ddl = true;
+					}
+				}
+			}
+
+			if (has_any_ddl) {
+				for (auto &item : items) {
+					string qualified_tbl = dialect.QualifyTable(item.cfg.pg_schema, item.cfg.pg_table);
+					string select_list = build_select_list(item.cfg.pg_columns);
+					for (auto &op : item.dml_ops) {
+						verify_occ_op(item, qualified_tbl, select_list, op, "");
+					}
+				}
+			}
+
+			vector<BranchPushTableResult> group_results(items.size());
+			idx_t applied_ddl_count = 0;
+			for (idx_t i = 0; i < items.size(); i++) {
+				group_results[i].table_name = items[i].table_name;
+				for (auto &ddl : filtered_ddls[i]) {
+					client->Query(ddl.sql);
+					group_results[i].ddl_statements++;
+					applied_ddl_count++;
+				}
+			}
+
+			client->Query(dialect.BeginTransactionSql());
+			try {
+				for (idx_t i = 0; i < items.size(); i++) {
+					apply_dml_for_item(items[i], group_results[i], dialect.SelectForUpdateSuffix());
+					group_results[i].status = "PUSHED";
+				}
+				client->Query(dialect.CommitTransactionSql());
+			} catch (const TransactionException &ex) {
+				try {
+					client->Query(dialect.RollbackTransactionSql());
+				} catch (...) {
+					// Best-effort rollback on connection/transaction error.
+				}
+				if (applied_ddl_count > 0) {
+					throw TransactionException(
+					    "%s (note: %llu non-transactional DDL statement(s) were already applied on %s)",
+					    ErrorData(ex).RawMessage(), applied_ddl_count, dialect.EngineName());
+				}
+				throw;
+			} catch (...) {
+				try {
+					client->Query(dialect.RollbackTransactionSql());
+				} catch (...) {
+					// Best-effort rollback on connection/transaction error.
+				}
+				throw;
+			}
+			for (auto &r : group_results) {
+				results.push_back(std::move(r));
+			}
 		}
-		client.Query("COMMIT");
-	} catch (...) {
-		try {
-			client.Query("ROLLBACK");
-		} catch (...) {
-		}
-		throw;
 	}
 
 	return results;
