@@ -68,16 +68,16 @@ void SignalHandler(int) {
 }
 
 void PrintUsage() {
-	std::cout << R"(Graft v0.1 — Git-style branches grafted onto any running PostgreSQL
+	std::cout << R"(Graft v0.1 — Git-style branches grafted onto any running database
 
 Usage:
   graft [options]                    Start interactive SQL shell
-  graft serve [options]              Start PostgreSQL Wire v3 proxy server
+  graft serve [options]              Start wire-protocol proxy server
 
 Options:
-  --pg <conn_str>        PostgreSQL URI (e.g. postgres://user:pass@127.0.0.1:5432/demo)
+  --mount <uri>          Upstream database URI (e.g. postgres://user:pass@127.0.0.1:5432/demo)
   --store <path>         Local Graft CoW branch store file (default: ./graft.db)
-  --schema <name>        PostgreSQL schema to mount (default: public)
+  --schema <name>        Upstream schema to mount (default: public)
   --listen <host:port>   Listen address for 'graft serve' (default: 127.0.0.1:5433)
   -c <sql>               Execute SQL command(s) and exit
   -v, --verbose          Log incoming SQL statements in 'graft serve' mode
@@ -86,7 +86,7 @@ Options:
 Interactive dot-commands:
   .help                  Show Graft SQL cheat sheet
   .branches              List all branches (SHOW BRANCHES)
-  .tables                List mounted PG tables (SHOW PG TABLES)
+  .tables                List mounted upstream tables (SHOW MOUNTED TABLES)
   .log                   Show commit log of current branch
   .quit / .exit          Exit Graft shell
 )";
@@ -94,20 +94,21 @@ Interactive dot-commands:
 
 void PrintCheatSheet() {
 	std::cout << R"(Graft SQL Cheat Sheet:
-  SHOW PG TABLES;                                 -- Inspect mounted PostgreSQL tables
+  MOUNT '<uri>' [SCHEMA '<name>'];                -- Mount upstream database (0 rows copied)
+  SHOW MOUNTED TABLES;                            -- Inspect mounted upstream tables
   SHOW BRANCHES;                                  -- List all CoW branches
-  CREATE BRANCH exp_1;                            -- O(1) zero-copy branch (< 1ms)
+  CREATE BRANCH exp_1;                            -- O(1) zero-copy branch (< 6ms)
   USE BRANCH exp_1;                               -- Switch active branch
-  UPDATE products SET price = 80 WHERE id = 1;    -- Isolated in local CoW delta (0 writes to PG!)
+  UPDATE products SET price = 80 WHERE id = 1;    -- Isolated in local CoW delta (0 upstream writes!)
   ALTER TABLE products ADD COLUMN tag VARCHAR DEFAULT 'sale';
   COMMIT BRANCH 'pricing experiment';             -- Seal immutable CoW commit
   SELECT * FROM products AT (BRANCH => 'main');   -- Time-travel query on another branch
-  SELECT * FROM DIFF('main', 'exp_1', 'products');-- Fast delta-only diff (0 PG queries)
+  SELECT * FROM DIFF('main', 'exp_1', 'products');-- Fast delta-only diff (0 upstream queries)
   MERGE BRANCH exp_1;                             -- LCA-based 3-way PK merge
   SELECT * FROM merge_conflicts();                -- Inspect any 3-way merge conflicts
-  EXPORT PATCH FROM main TO exp_1;                -- Export OCC-guarded PostgreSQL SQL patch
-  PUSH BRANCH exp_1 TO PG;                        -- Atomic OCC-verified push to PostgreSQL
-  FREEZE TABLE products;                          -- Materialize PG table locally for offline use
+  EXPORT PATCH FROM main TO exp_1;                -- Export OCC-guarded SQL patch
+  PUSH BRANCH exp_1 [TO '<uri>'];                 -- Atomic OCC-verified push to upstream
+  FREEZE TABLE products;                          -- Materialize table locally into columnar CoW
   VACUUM BRANCHES;                                -- Mark-and-Sweep GC for unreachable CoW blocks
 )";
 }
@@ -294,8 +295,8 @@ bool ExecuteAndPrint(Connection &con, const string &sql) {
 	return ok;
 }
 
-bool HasMountedPgTables(Connection &con) {
-	auto res = con.Query("SHOW PG TABLES;");
+bool HasMountedTables(Connection &con) {
+	auto res = con.Query("SHOW MOUNTED TABLES;");
 	return !res->HasError() && res->RowCount() > 0;
 }
 
@@ -317,9 +318,9 @@ int main(int argc, char **argv) {
 
 	bool serve_mode = false;
 	bool verbose = false;
-	string pg_conn;
+	string mount_uri;
 	string store_path = "graft.db";
-	string pg_schema;
+	string mount_schema;
 	string listen_addr = "127.0.0.1:5433";
 	string one_shot_sql;
 
@@ -338,12 +339,12 @@ int main(int argc, char **argv) {
 			return 0;
 		} else if (arg == "-v" || arg == "--verbose") {
 			verbose = true;
-		} else if (arg == "--pg" && i + 1 < argc) {
-			pg_conn = argv[++i];
+		} else if (arg == "--mount" && i + 1 < argc) {
+			mount_uri = argv[++i];
 		} else if (arg == "--store" && i + 1 < argc) {
 			store_path = argv[++i];
 		} else if (arg == "--schema" && i + 1 < argc) {
-			pg_schema = argv[++i];
+			mount_schema = argv[++i];
 		} else if (arg == "--listen" && i + 1 < argc) {
 			listen_addr = argv[++i];
 		} else if (arg == "-c" && i + 1 < argc) {
@@ -358,25 +359,25 @@ int main(int argc, char **argv) {
 		DuckDB db(store_path);
 		Connection con(db);
 
-		// Auto-mount PostgreSQL if --pg was provided and no PG tables are mounted yet in this store.
-		if (!pg_conn.empty()) {
-			if (!HasMountedPgTables(con)) {
-				string mount_sql = "MOUNT PG '" + StringUtil::Replace(pg_conn, "'", "''") + "'";
-				if (!pg_schema.empty()) {
-					mount_sql += " SCHEMA '" + StringUtil::Replace(pg_schema, "'", "''") + "'";
+		// Auto-mount upstream database if --mount was provided and no tables are mounted yet in this store.
+		if (!mount_uri.empty()) {
+			if (!HasMountedTables(con)) {
+				string mount_sql = "MOUNT '" + StringUtil::Replace(mount_uri, "'", "''") + "'";
+				if (!mount_schema.empty()) {
+					mount_sql += " SCHEMA '" + StringUtil::Replace(mount_schema, "'", "''") + "'";
 				}
 				mount_sql += ";";
 				auto mres = con.Query(mount_sql);
 				if (mres->HasError()) {
-					std::cerr << "Failed to mount PostgreSQL: " << mres->GetError() << std::endl;
+					std::cerr << "Failed to mount upstream database: " << mres->GetError() << std::endl;
 					return 1;
 				}
-				auto cres = con.Query("COMMIT BRANCH 'initial PG mount';");
+				auto cres = con.Query("COMMIT BRANCH 'initial upstream mount';");
 				if (cres->HasError()) {
 					std::cerr << "Failed to commit initial mount: " << cres->GetError() << std::endl;
 					return 1;
 				}
-				auto parsed = PgConnectionParams::Parse(pg_conn);
+				auto parsed = PgConnectionParams::Parse(mount_uri);
 				std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Mounted "
 				          << parsed.ToRedactedString() << " (" << mres->RowCount() << " tables, 0 rows copied)"
 				          << std::endl;
@@ -444,7 +445,7 @@ int main(int argc, char **argv) {
 				} else if (trimmed == ".branches") {
 					ExecuteAndPrint(con, "SHOW BRANCHES;");
 				} else if (trimmed == ".tables") {
-					ExecuteAndPrint(con, "SHOW PG TABLES;");
+					ExecuteAndPrint(con, "SHOW MOUNTED TABLES;");
 				} else if (trimmed == ".log") {
 					ExecuteAndPrint(con, "SHOW BRANCH LOG;");
 				} else {

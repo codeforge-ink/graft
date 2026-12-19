@@ -53,7 +53,7 @@ def main() -> int:
         [
             GRAFT_BIN,
             "serve",
-            "--pg",
+            "--mount",
             TEST_PG_URI,
             "--store",
             STORE_PATH,
@@ -181,7 +181,7 @@ def main() -> int:
             },
         ]
         mcp_proc = subprocess.run(
-            [sys.executable, "tools/graft/mcp_server.py", "--graft", GRAFT_BIN, "--pg", TEST_PG_URI, "--store", mcp_store],
+            [sys.executable, "tools/graft/mcp_server.py", "--graft", GRAFT_BIN, "--mount", TEST_PG_URI, "--store", mcp_store],
             input="\n".join(json.dumps(r) for r in mcp_reqs) + "\n",
             capture_output=True,
             text=True,

@@ -2,7 +2,7 @@
 """
 Graft v0.1 Benchmark Suite against live PostgreSQL 17.5.
 Seeds a 50,000-row table in a temporary schema `bench` on PostgreSQL, then measures:
-  1. MOUNT PG (zero-copy metadata mount)
+  1. MOUNT (zero-copy metadata mount)
   2. CREATE BRANCH O(1) CoW latency (avg / p95 over 20 branches)
   3. USE BRANCH switch latency
   4. Fast Delta DIFF() vs live PG full scan (0 PG queries)
@@ -80,10 +80,10 @@ def main() -> int:
     cleanup_store()
 
     try:
-        # 1. Measure MOUNT PG cold startup (0 rows copied!)
+        # 1. Measure MOUNT cold startup (0 rows copied!)
         t0 = time.perf_counter()
         subprocess.run(
-            [GRAFT_BIN, "--pg", BENCH_PG_URI, "--store", STORE_PATH, "-c", "SHOW PG TABLES;"],
+            [GRAFT_BIN, "--mount", BENCH_PG_URI, "--store", STORE_PATH, "-c", "SHOW MOUNTED TABLES;"],
             capture_output=True,
             text=True,
             check=True,
@@ -145,7 +145,7 @@ def main() -> int:
                     frozen_agg_times_ms.append((time.perf_counter() - ts) * 1000.0)
 
             print("\n=== Graft v0.1 Benchmark Results (50,000-row PostgreSQL 17.5 table) ===")
-            print(f"1. MOUNT PG (0 rows copied)         : {mount_ms:7.2f} ms (store={size_after_mount / 1024:.1f} KB)")
+            print(f"1. MOUNT (0 rows copied)            : {mount_ms:7.2f} ms (store={size_after_mount / 1024:.1f} KB)")
             print(
                 f"2. CREATE BRANCH (20 branches)      : avg {statistics.mean(branch_times_ms):5.2f} ms | "
                 f"median {statistics.median(branch_times_ms):5.2f} ms"

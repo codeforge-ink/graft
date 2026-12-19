@@ -308,7 +308,7 @@ private:
 
 } // namespace
 
-TEST_CASE("PG Overlay: MOUNT PG, multi-branch CoW DML isolation, AT time-travel, rollback, and FREEZE TABLE",
+TEST_CASE("Overlay: MOUNT, multi-branch CoW DML isolation, AT time-travel, rollback, and FREEZE TABLE",
           "[pg_overlay]") {
 	MockPgWireServer mock_pg;
 	auto port = mock_pg.Start();
@@ -321,12 +321,17 @@ TEST_CASE("PG Overlay: MOUNT PG, multi-branch CoW DML isolation, AT time-travel,
 		DuckDB db(db_path);
 		Connection con(db);
 
-		// 1. Mount running PG database (0 rows copied)
-		auto mount_res = con.Query("MOUNT PG '" + conn_str + "';");
+		// 0. Unsupported database engine scheme produces a clear error
+		auto bad_scheme = con.Query("MOUNT 'mysql://readonly:secret@127.0.0.1:3306/app';");
+		REQUIRE(bad_scheme->HasError());
+		REQUIRE(StringUtil::Contains(bad_scheme->GetError(), "not yet supported"));
+
+		// 1. Mount running upstream database (0 rows copied)
+		auto mount_res = con.Query("MOUNT '" + conn_str + "';");
 		REQUIRE_NO_FAIL(*mount_res);
 		REQUIRE(mount_res->RowCount() == 2);
 
-		auto show_res = con.Query("SHOW PG TABLES;");
+		auto show_res = con.Query("SHOW MOUNTED TABLES;");
 		REQUIRE_NO_FAIL(*show_res);
 		REQUIRE(show_res->RowCount() == 2);
 

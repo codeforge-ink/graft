@@ -1402,7 +1402,7 @@ void BranchDiffMergeManager::RegisterFunctions(BuiltinFunctions &set) {
 	                                    PatchExecute, PatchBind, PatchInit));
 	set.AddFunction(patch_set);
 
-	TableFunctionSet push_set("push_branch_to_pg");
+	TableFunctionSet push_set("push_branch");
 	push_set.AddFunction(TableFunction({LogicalType::VARCHAR}, PushExecute, PushBind, PushInit));
 	push_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, PushExecute, PushBind, PushInit));
 	push_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, PushExecute,

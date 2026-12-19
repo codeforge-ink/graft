@@ -104,21 +104,21 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformVacuumBranchesStatement
 	return MakeBranchTableFunctionQuery("branch_gc", std::move(args));
 }
 
-// MountPgSchemaClause <- 'SCHEMA' BranchNameRef
-string PEGTransformerFactory::TransformMountPgSchemaClause(PEGTransformer &transformer, const string &schema_name) {
+// MountSchemaClause <- 'SCHEMA' BranchNameRef
+string PEGTransformerFactory::TransformMountSchemaClause(PEGTransformer &transformer, const string &schema_name) {
 	return schema_name;
 }
 
-// MountPgStatement <- 'MOUNT' 'PG' StringLiteral MountPgSchemaClause?
-unique_ptr<SQLStatement> PEGTransformerFactory::TransformMountPgStatement(PEGTransformer &transformer,
-                                                                          const string &conn_str,
-                                                                          const optional<string> &schema_name) {
+// MountStatement <- 'MOUNT' StringLiteral MountSchemaClause?
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformMountStatement(PEGTransformer &transformer,
+                                                                        const string &conn_str,
+                                                                        const optional<string> &schema_name) {
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(conn_str));
 	if (schema_name) {
 		args.push_back(ConstantExpression::String(*schema_name));
 	}
-	return MakeBranchTableFunctionQuery("mount_pg", std::move(args));
+	return MakeBranchTableFunctionQuery("mount_source", std::move(args));
 }
 
 // FreezeTableStatement <- 'FREEZE' 'TABLE' BranchNameRef
@@ -126,13 +126,13 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformFreezeTableStatement(PE
                                                                               const string &table_name) {
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(table_name));
-	return MakeBranchTableFunctionQuery("freeze_pg_table", std::move(args));
+	return MakeBranchTableFunctionQuery("freeze_table", std::move(args));
 }
 
-// ShowPgTablesStatement <- 'SHOW' 'PG' 'TABLES'
-unique_ptr<SQLStatement> PEGTransformerFactory::TransformShowPgTablesStatement(PEGTransformer &transformer) {
+// ShowMountedTablesStatement <- 'SHOW' 'MOUNTED' 'TABLES'
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformShowMountedTablesStatement(PEGTransformer &transformer) {
 	vector<unique_ptr<ParsedExpression>> args;
-	return MakeBranchTableFunctionQuery("pg_overlay_tables", std::move(args));
+	return MakeBranchTableFunctionQuery("mounted_tables", std::move(args));
 }
 
 // MergeBranchStrategyClause <- 'WITH' 'STRATEGY' BranchNameRef
@@ -145,8 +145,8 @@ string PEGTransformerFactory::TransformBranchTableFilterClause(PEGTransformer &t
 	return table_name;
 }
 
-// PushUsingConnClause <- 'USING' StringLiteral
-string PEGTransformerFactory::TransformPushUsingConnClause(PEGTransformer &transformer, const string &conn_str) {
+// PushTargetConnClause <- 'TO' StringLiteral
+string PEGTransformerFactory::TransformPushTargetConnClause(PEGTransformer &transformer, const string &conn_str) {
 	return conn_str;
 }
 
@@ -176,7 +176,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformExportPatchStatement(PE
 	return MakeBranchTableFunctionQuery("export_patch", std::move(args));
 }
 
-// PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef 'TO' 'PG' PushUsingConnClause? BranchTableFilterClause?
+// PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef PushTargetConnClause? BranchTableFilterClause?
 unique_ptr<SQLStatement> PEGTransformerFactory::TransformPushBranchStatement(PEGTransformer &transformer,
                                                                              const string &branch_ref,
                                                                              const optional<string> &conn_str,
@@ -189,7 +189,7 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformPushBranchStatement(PEG
 	if (table_name) {
 		args.push_back(ConstantExpression::String(*table_name));
 	}
-	return MakeBranchTableFunctionQuery("push_branch_to_pg", std::move(args));
+	return MakeBranchTableFunctionQuery("push_branch", std::move(args));
 }
 
 } // namespace duckdb

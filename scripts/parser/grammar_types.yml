@@ -117,9 +117,9 @@ SQLStatement:
     - ShowBranchesStatement
     - ShowBranchLogStatement
     - VacuumBranchesStatement
-    - MountPgStatement
+    - MountStatement
     - FreezeTableStatement
-    - ShowPgTablesStatement
+    - ShowMountedTablesStatement
     - MergeBranchStatement
     - ExportPatchStatement
     - PushBranchStatement
@@ -1124,10 +1124,10 @@ String:
     - CommitAtUnit
     - BranchNameRef
     - BranchFromClause
-    - MountPgSchemaClause
+    - MountSchemaClause
     - MergeBranchStrategyClause
     - BranchTableFilterClause
-    - PushUsingConnClause
+    - PushTargetConnClause
     - TrimDirection
     - TrimBoth
     - TrimLeading

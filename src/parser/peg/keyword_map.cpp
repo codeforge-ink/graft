@@ -266,6 +266,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("month");
 	unreserved_keyword_map.insert("months");
 	unreserved_keyword_map.insert("mount");
+	unreserved_keyword_map.insert("mounted");
 	unreserved_keyword_map.insert("move");
 	unreserved_keyword_map.insert("name");
 	unreserved_keyword_map.insert("names");
@@ -745,6 +746,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("minvalue");
 	bare_label_keyword_map.insert("mode");
 	bare_label_keyword_map.insert("mount");
+	bare_label_keyword_map.insert("mounted");
 	bare_label_keyword_map.insert("move");
 	bare_label_keyword_map.insert("name");
 	bare_label_keyword_map.insert("names");

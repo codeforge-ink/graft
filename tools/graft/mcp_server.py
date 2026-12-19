@@ -2,15 +2,15 @@
 """
 Graft MCP Server (Zero-Dependency Stdio JSON-RPC 2.0)
 
-Exposes Graft's zero-copy PostgreSQL branching engine as Model Context Protocol (MCP)
-tools so AI Coding / Data Agents can safely fork a live PostgreSQL database, run
+Exposes Graft's zero-copy database branching engine as Model Context Protocol (MCP)
+tools so AI Coding / Data Agents can safely fork any live upstream database, run
 arbitrary INSERT/UPDATE/DELETE/ALTER experiments in isolation, inspect DIFFs, and
-export OCC-guarded SQL patches without ever touching production PostgreSQL.
+export OCC-guarded SQL patches without ever touching production.
 
 Usage:
   python tools/graft/mcp_server.py \
       --graft ./build/reldebug/graft.exe \
-      --pg "postgres://readonly:pass@127.0.0.1:5432/demo" \
+      --mount "postgres://readonly:pass@127.0.0.1:5432/demo" \
       --store ./agent_sandbox.graft
 """
 
@@ -23,15 +23,15 @@ from typing import Any, Dict, List
 
 
 class GraftRunner:
-    def __init__(self, graft_bin: str, pg_uri: str, store_path: str) -> None:
+    def __init__(self, graft_bin: str, mount_uri: str, store_path: str) -> None:
         self.graft_bin = graft_bin
-        self.pg_uri = pg_uri
+        self.mount_uri = mount_uri
         self.store_path = store_path
 
     def run_sql(self, sql: str) -> Dict[str, Any]:
         cmd = [self.graft_bin, "--store", self.store_path]
-        if self.pg_uri:
-            cmd.extend(["--pg", self.pg_uri])
+        if self.mount_uri:
+            cmd.extend(["--mount", self.mount_uri])
         cmd.extend(["-c", sql])
         proc = subprocess.run(
             cmd,
@@ -73,7 +73,7 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "graft_query",
         "description": (
             "Execute arbitrary SQL (SELECT, INSERT, UPDATE, DELETE, ALTER TABLE) inside an "
-            "isolated Graft branch. Upstream PostgreSQL receives ZERO writes."
+            "isolated Graft branch. Upstream production database receives ZERO writes."
         ),
         "inputSchema": {
             "type": "object",
@@ -90,7 +90,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "graft_diff",
-        "description": "Compute fast delta-only DIFF between two branches (0 queries to upstream PG).",
+        "description": "Compute fast delta-only DIFF between two branches (0 queries to upstream DB).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -103,7 +103,7 @@ TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "graft_export_patch",
-        "description": "Export an auditable, OCC-guarded PostgreSQL SQL patch between two branches.",
+        "description": "Export an auditable, OCC-guarded SQL patch between two branches.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -223,12 +223,12 @@ def serve_stdio(runner: GraftRunner) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Graft MCP Server for AI Agent PostgreSQL Branching Sandboxes")
+    parser = argparse.ArgumentParser(description="Graft MCP Server for AI Agent Database Branching Sandboxes")
     parser.add_argument("--graft", default=os.environ.get("GRAFT_BIN", "./build/reldebug/graft.exe"))
-    parser.add_argument("--pg", default=os.environ.get("GRAFT_PG_URI", ""))
+    parser.add_argument("--mount", default=os.environ.get("GRAFT_MOUNT_URI", ""))
     parser.add_argument("--store", default=os.environ.get("GRAFT_STORE", "./agent_sandbox.graft"))
     args = parser.parse_args()
-    runner = GraftRunner(args.graft, args.pg, args.store)
+    runner = GraftRunner(args.graft, args.mount, args.store)
     serve_stdio(runner)
     return 0
 

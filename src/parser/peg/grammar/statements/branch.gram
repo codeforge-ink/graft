@@ -7,19 +7,19 @@ BranchStatement <-
 	ShowBranchesStatement /
 	ShowBranchLogStatement /
 	VacuumBranchesStatement /
-	MountPgStatement /
+	MountStatement /
 	FreezeTableStatement /
-	ShowPgTablesStatement /
+	ShowMountedTablesStatement /
 	MergeBranchStatement /
 	ExportPatchStatement /
 	PushBranchStatement
 
 BranchNameRef <- Identifier / StringLiteral
 BranchFromClause <- 'FROM' BranchNameRef
-MountPgSchemaClause <- 'SCHEMA' BranchNameRef
+MountSchemaClause <- 'SCHEMA' BranchNameRef
 MergeBranchStrategyClause <- 'WITH' 'STRATEGY' BranchNameRef
 BranchTableFilterClause <- 'TABLE' BranchNameRef
-PushUsingConnClause <- 'USING' StringLiteral
+PushTargetConnClause <- 'TO' StringLiteral
 
 CreateBranchStatement <- 'CREATE' 'BRANCH' BranchNameRef BranchFromClause?
 UseBranchStatement <- 'USE' 'BRANCH' BranchNameRef
@@ -29,9 +29,9 @@ ResetBranchStatement <- 'RESET' 'BRANCH' BranchNameRef 'TO' 'COMMIT' NumberLiter
 ShowBranchesStatement <- 'SHOW' 'BRANCHES'
 ShowBranchLogStatement <- 'SHOW' 'BRANCH' 'LOG' BranchNameRef?
 VacuumBranchesStatement <- 'VACUUM' 'BRANCHES'
-MountPgStatement <- 'MOUNT' 'PG' StringLiteral MountPgSchemaClause?
+MountStatement <- 'MOUNT' StringLiteral MountSchemaClause?
 FreezeTableStatement <- 'FREEZE' 'TABLE' BranchNameRef
-ShowPgTablesStatement <- 'SHOW' 'PG' 'TABLES'
+ShowMountedTablesStatement <- 'SHOW' 'MOUNTED' 'TABLES'
 MergeBranchStatement <- 'MERGE' 'BRANCH' BranchNameRef MergeBranchStrategyClause?
 ExportPatchStatement <- 'EXPORT' 'PATCH' 'FROM' BranchNameRef 'TO' BranchNameRef BranchTableFilterClause?
-PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef 'TO' 'PG' PushUsingConnClause? BranchTableFilterClause?
+PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef PushTargetConnClause? BranchTableFilterClause?

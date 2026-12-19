@@ -798,8 +798,23 @@ static void EnsureOverlaySchemaExists(Catalog &catalog, CatalogTransaction tx) {
 	catalog.CreateSchema(tx, schema_info);
 }
 
+static void ValidateUpstreamUriScheme(const string &conn_str) {
+	auto pos = conn_str.find("://");
+	if (pos == string::npos) {
+		return;
+	}
+	auto scheme = StringUtil::Lower(conn_str.substr(0, pos));
+	if (scheme != "postgres" && scheme != "postgresql") {
+		throw NotImplementedException(
+		    "Database engine scheme \"%s://\" is not yet supported in Graft v0.1 (currently supported: postgres://, "
+		    "postgresql://)",
+		    scheme);
+	}
+}
+
 vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, const string &conn_str,
                                                      const string &schema_override, const string &table_filter) {
+	ValidateUpstreamUriScheme(conn_str);
 	auto params = PgConnectionParams::Parse(conn_str);
 	if (!schema_override.empty()) {
 		params.schema = schema_override;
@@ -812,7 +827,7 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 	auto &storage = GetBranchableStorage(context);
 	auto &db = storage.GetAttached();
 	if (db.IsReadOnly()) {
-		throw InvalidInputException("Cannot MOUNT PG on read-only database \"%s\"", db.GetName());
+		throw InvalidInputException("Cannot MOUNT on read-only database \"%s\"", db.GetName());
 	}
 	MetaTransaction::Get(context).ModifyDatabase(db, DatabaseModificationType::CREATE_CATALOG_ENTRY);
 	auto &catalog = db.GetCatalog().Cast<DuckCatalog>();
@@ -1044,9 +1059,9 @@ static unique_ptr<FunctionData> MountPgBind(ClientContext &context, TableFunctio
 	}
 	names.emplace_back("table_name");
 	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("pg_schema");
+	names.emplace_back("source_schema");
 	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("pg_table");
+	names.emplace_back("source_table");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("column_count");
 	return_types.emplace_back(LogicalType::UBIGINT);
@@ -1087,9 +1102,9 @@ static unique_ptr<FunctionData> ListPgTablesBind(ClientContext &context, TableFu
                                                  vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names.emplace_back("table_name");
 	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("pg_schema");
+	names.emplace_back("source_schema");
 	return_types.emplace_back(LogicalType::VARCHAR);
-	names.emplace_back("pg_table");
+	names.emplace_back("source_table");
 	return_types.emplace_back(LogicalType::VARCHAR);
 	names.emplace_back("column_count");
 	return_types.emplace_back(LogicalType::UBIGINT);
@@ -1145,7 +1160,7 @@ static void FreezeExecute(ClientContext &context, TableFunctionInput &data_p, Da
 } // namespace
 
 void PgOverlayManager::RegisterFunctions(BuiltinFunctions &set) {
-	TableFunctionSet mount_set("mount_pg");
+	TableFunctionSet mount_set("mount_source");
 	mount_set.AddFunction(TableFunction({LogicalType::VARCHAR}, MountPgExecute, MountPgBind, MountPgInit));
 	mount_set.AddFunction(
 	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, MountPgExecute, MountPgBind, MountPgInit));
@@ -1153,10 +1168,10 @@ void PgOverlayManager::RegisterFunctions(BuiltinFunctions &set) {
 	                                    MountPgExecute, MountPgBind, MountPgInit));
 	set.AddFunction(mount_set);
 
-	TableFunction freeze_fn("freeze_pg_table", {LogicalType::VARCHAR}, FreezeExecute, FreezeBind, FreezeInit);
+	TableFunction freeze_fn("freeze_table", {LogicalType::VARCHAR}, FreezeExecute, FreezeBind, FreezeInit);
 	set.AddFunction(freeze_fn);
 
-	TableFunction list_fn("pg_overlay_tables", {}, MountPgExecute, ListPgTablesBind, ListPgTablesInit);
+	TableFunction list_fn("mounted_tables", {}, MountPgExecute, ListPgTablesBind, ListPgTablesInit);
 	set.AddFunction(list_fn);
 }
 

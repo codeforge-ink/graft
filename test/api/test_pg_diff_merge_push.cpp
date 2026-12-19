@@ -302,7 +302,7 @@ private:
 
 } // namespace
 
-TEST_CASE("M3: Fast DIFF, LCA 3-Way MERGE with conflicts, EXPORT PATCH, and OCC PUSH TO PG", "[pg_diff_merge_push]") {
+TEST_CASE("M3: Fast DIFF, LCA 3-Way MERGE with conflicts, EXPORT PATCH, and OCC PUSH BRANCH", "[pg_diff_merge_push]") {
 	TransactionalMockPgServer mock_pg;
 	uint16_t port = mock_pg.Start();
 	string conn_str = StringUtil::Format("postgres://postgres@127.0.0.1:%u/app?schema=public", port);
@@ -315,8 +315,8 @@ TEST_CASE("M3: Fast DIFF, LCA 3-Way MERGE with conflicts, EXPORT PATCH, and OCC 
 		DuckDB db(db_path);
 		Connection con(db);
 
-		// 1. Mount PG and commit baseline on main.
-		REQUIRE_NO_FAIL(*con.Query("MOUNT PG '" + conn_str + "';"));
+		// 1. Mount upstream database and commit baseline on main.
+		REQUIRE_NO_FAIL(*con.Query("MOUNT '" + conn_str + "';"));
 		REQUIRE_NO_FAIL(*con.Query("COMMIT BRANCH 'mounted baseline';"));
 
 		// 2. Branch exp_a: update id=1, delete id=2, insert id=4, add column tag.
@@ -441,11 +441,11 @@ TEST_CASE("M3: Fast DIFF, LCA 3-Way MERGE with conflicts, EXPORT PATCH, and OCC 
 		REQUIRE_NO_FAIL(*c_now_72);
 		REQUIRE(CHECK_COLUMN(c_now_72, 0, {72.0}));
 
-		// 7. OCC Conflict Detection during PUSH BRANCH TO PG:
-		// Simulate concurrent upstream PG modification on id=1 (100.0 -> 999.0) before pushing main.
+		// 7. OCC Conflict Detection during PUSH BRANCH:
+		// Simulate concurrent upstream modification on id=1 (100.0 -> 999.0) before pushing main.
 		mock_pg.ExecUpstream("UPDATE \"public\".\"products\" SET price = 999.0 WHERE id = 1;");
 
-		auto push_conflict = con.Query("PUSH BRANCH main TO PG USING '" + conn_str + "';");
+		auto push_conflict = con.Query("PUSH BRANCH main TO '" + conn_str + "';");
 		REQUIRE(push_conflict->HasError());
 		REQUIRE(StringUtil::Contains(push_conflict->GetError(), "OCC conflict"));
 
@@ -456,11 +456,11 @@ TEST_CASE("M3: Fast DIFF, LCA 3-Way MERGE with conflicts, EXPORT PATCH, and OCC 
 		REQUIRE(CHECK_COLUMN(pg_after_abort, 0, {1, 2, 3}));
 		REQUIRE(CHECK_COLUMN(pg_after_abort, 1, {999.0, 10.0, 50.0}));
 
-		// 8. Happy-path atomic PUSH BRANCH TO PG:
+		// 8. Happy-path atomic PUSH BRANCH:
 		// Restore upstream id=1 back to 100.0 so OCC hash matches, then push main!
 		mock_pg.ExecUpstream("UPDATE \"public\".\"products\" SET price = 100.0 WHERE id = 1;");
 
-		auto push_ok = con.Query("PUSH BRANCH main TO PG USING '" + conn_str + "';");
+		auto push_ok = con.Query("PUSH BRANCH main TO '" + conn_str + "';");
 		REQUIRE_NO_FAIL(*push_ok);
 		REQUIRE(CHECK_COLUMN(push_ok, 0, {"products"}));
 		REQUIRE(CHECK_COLUMN(push_ok, 1, {1})); // 1 inserted (id=4)

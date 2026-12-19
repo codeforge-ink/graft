@@ -1,7 +1,7 @@
-# Graft — Git-Style Branches Grafted Onto Any Running PostgreSQL
+# Graft — Git-Style Branches Grafted Onto Any Running Database
 
-> **Zero migration. Zero PostgreSQL plugins. Zero writes to production.**  
-> Point Graft at any live PostgreSQL database (RDS, Aurora, Supabase, Neon, or self-hosted) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, fast delta `DIFF`, LCA 3-way `MERGE`, OCC-guarded `EXPORT PATCH` / `PUSH`, and a drop-in PG Wire v3 proxy** for `psql`, `psycopg`, DBeaver, and AI Agents.
+> **Zero migration. Zero database plugins. Zero writes to production.**  
+> Point Graft at any live database (**PostgreSQL** today via RDS, Aurora, Supabase, Neon, or self-hosted; **MySQL, Iceberg, SQLite & Parquet** on the roadmap) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, fast delta `DIFF`, LCA 3-way `MERGE`, OCC-guarded `EXPORT PATCH` / `PUSH BRANCH`, and a drop-in wire proxy** for `psql`, `psycopg`, DBeaver, and AI Agents.
 
 Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
 
@@ -11,10 +11,10 @@ Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
 
 | Problem | Traditional Approach | With **Graft** |
 | :--- | :--- | :--- |
-| **AI Coding / Data Agent sandbox** | Give agent a read-only replica (can't test writes) or a slow `pg_dump` clone | Give agent a live CoW branch in **~5 ms**; agent runs full `INSERT`/`UPDATE`/`DELETE`/`ALTER` with **0 writes to PG** |
-| **Schema & data migration dry-runs** | Clone tens of GBs to staging before testing | `MOUNT PG` copies **0 rows**; test DDL + DML on a branch, inspect `DIFF`, then `EXPORT PATCH` |
-| **Data PR workflow** | Ad-hoc SQL scripts run directly on production | `CREATE BRANCH` → `DIFF` → `MERGE BRANCH` (3-way LCA) → OCC-checked `PUSH BRANCH TO PG` |
-| **Offline / high-speed analytics** | Hammer production PG with repeated `GROUP BY` scans | `FREEZE TABLE` snapshots hot tables locally into DuckDB columnar CoW storage (**~40x faster**) |
+| **AI Coding / Data Agent sandbox** | Give agent a read-only replica (can't test writes) or a slow dump clone | Give agent a live CoW branch in **~5 ms**; agent runs full `INSERT`/`UPDATE`/`DELETE`/`ALTER` with **0 writes to production** |
+| **Schema & data migration dry-runs** | Clone tens of GBs to staging before testing | `MOUNT` copies **0 rows**; test DDL + DML on a branch, inspect `DIFF`, then `EXPORT PATCH` |
+| **Data PR workflow** | Ad-hoc SQL scripts run directly on production | `CREATE BRANCH` → `DIFF` → `MERGE BRANCH` (3-way LCA) → OCC-checked `PUSH BRANCH` |
+| **Offline / high-speed analytics** | Hammer production DB with repeated `GROUP BY` scans | `FREEZE TABLE` snapshots hot tables locally into DuckDB columnar CoW storage (**~40x faster**) |
 
 ---
 
@@ -24,17 +24,17 @@ Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
 flowchart TD
     subgraph Frontends["Drop-in Frontends"]
         CLI["graft CLI (ClickHouse-style PrettyCompact REPL)"]
-        PGWire["graft serve (PG Wire v3 Proxy: psql / psycopg / DBeaver)"]
+        Wire["graft serve (Wire Proxy: psql / psycopg / DBeaver)"]
         MCP["tools/graft/mcp_server.py (AI Agent MCP Sandbox)"]
     end
 
     subgraph SQL["First-Class Branch SQL (DuckDB 2.0 PEG Parser)"]
-        PEG["MOUNT PG / CREATE|USE|DROP|COMMIT|MERGE|PUSH BRANCH / DIFF / EXPORT PATCH / FREEZE TABLE / AT (BRANCH => ...)"]
+        PEG["MOUNT / SHOW MOUNTED TABLES / CREATE|USE|DROP|COMMIT|MERGE|PUSH BRANCH / DIFF / EXPORT PATCH / FREEZE TABLE / AT (BRANCH => ...)"]
     end
 
-    subgraph Overlay["PG Overlay Engine (src/branch/pg_overlay/)"]
-        Scan["Merge-on-Read Scan (WHERE & Projection Pushdown to PG)"]
-        DML["DML Interceptor (Zero writes to PG -> __pgbranch.__delta_<T>)"]
+    subgraph Overlay["Upstream Overlay Engine (src/branch/pg_overlay/)"]
+        Scan["Merge-on-Read Scan (WHERE & Projection Pushdown)"]
+        DML["DML Interceptor (Zero upstream writes -> local CoW delta)"]
         DiffMerge["Fast O(|Delta|) DIFF, LCA 3-Way MERGE, OCC PATCH & Atomic PUSH"]
     end
 
@@ -43,14 +43,14 @@ flowchart TD
         Blocks["Immutable Sealed MetadataBlocks + Mark-and-Sweep GC (VACUUM BRANCHES)"]
     end
 
-    PG[("Any Running PostgreSQL (RDS / Aurora / Supabase / Self-Hosted)")]
+    Upstream[("Any Running Database (v0.1: PostgreSQL · Roadmap: MySQL / Iceberg / Parquet)")]
 
     CLI --> PEG
-    PGWire --> PEG
+    Wire --> PEG
     MCP --> CLI
     PEG --> Scan & DML & DiffMerge
-    Scan -->|"Read-only SELECT (pushdown)"| PG
-    DiffMerge -.->|"Explicit PUSH (single TX + SHA-256 OCC)"| PG
+    Scan -->|"Read-only SELECT (pushdown)"| Upstream
+    DiffMerge -.->|"Explicit PUSH (single TX + SHA-256 OCC)"| Upstream
     DML & DiffMerge --> DAG --> Blocks
 ```
 
@@ -61,7 +61,7 @@ flowchart TD
 ### 1. Interactive CLI
 
 ```bash
-graft --pg "postgres://readonly:pass@127.0.0.1:5432/demo" --store demo.graft
+graft --mount "postgres://readonly:pass@127.0.0.1:5432/demo" --store demo.graft
 ```
 
 ```sql
@@ -70,7 +70,7 @@ Graft v0.1 — Mounted postgres://readonly@127.0.0.1:5432/demo?schema=public (3 
 graft [main]> CREATE BRANCH exp_pricing;
 graft [main]> USE BRANCH exp_pricing;
 
--- Arbitrary DML & DDL: isolated in local CoW delta, ZERO writes to PostgreSQL!
+-- Arbitrary DML & DDL: isolated in local CoW delta, ZERO writes to upstream!
 graft [exp_pricing]> UPDATE products SET price = 99.0 WHERE id = 1;
 graft [exp_pricing]> DELETE FROM products WHERE id = 6;
 graft [exp_pricing]> INSERT INTO products VALUES (7, 'Standing Desk', 'office', 499.0, 15);
@@ -88,7 +88,7 @@ graft [exp_pricing]> SELECT id, name, price, discount FROM products ORDER BY id;
     └────┴────────────────────────────┴───────┴──────────┘
 6 rows in set. Elapsed: 0.014 sec.
 
--- Instant delta-only DIFF (0 queries to PostgreSQL)
+-- Instant delta-only DIFF (0 queries to upstream)
 graft [exp_pricing]> SELECT table_name, diff_type, pk_key, from_row, to_row
                      FROM DIFF('main', 'exp_pricing', 'products') ORDER BY pk_key;
 
@@ -98,19 +98,19 @@ graft [exp_pricing]> SELECT e.id, m.price AS old_price, e.price AS new_price
                      JOIN products m AT (BRANCH => 'main') ON e.id = m.id
                      WHERE e.price <> m.price;
 
--- Export auditable, OCC-guarded PostgreSQL SQL patch
+-- Export auditable, OCC-guarded SQL patch
 graft [exp_pricing]> EXPORT PATCH FROM main TO exp_pricing TABLE products;
 
--- Or atomically push to PostgreSQL with SHA-256 optimistic concurrency control
-graft [exp_pricing]> PUSH BRANCH exp_pricing TO PG USING 'postgres://writer:pass@127.0.0.1:5432/demo';
+-- Or atomically push to upstream with SHA-256 optimistic concurrency control
+graft [exp_pricing]> PUSH BRANCH exp_pricing TO 'postgres://writer:pass@127.0.0.1:5432/demo';
 ```
 
-### 2. Drop-In PostgreSQL Wire v3 Proxy (`graft serve`)
+### 2. Drop-In Wire Proxy (`graft serve`)
 
 Connect **`psql`**, **Python `psycopg`**, **DBeaver**, or **DataGrip** simply by changing the port to `5433`:
 
 ```bash
-graft serve --pg "postgres://readonly:pass@127.0.0.1:5432/demo" \
+graft serve --mount "postgres://readonly:pass@127.0.0.1:5432/demo" \
             --store demo.graft \
             --listen 127.0.0.1:5433
 ```
@@ -147,7 +147,7 @@ Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_b
       "args": [
         "tools/graft/mcp_server.py",
         "--graft", "./build/reldebug/graft",
-        "--pg", "postgres://readonly:pass@127.0.0.1:5432/demo",
+        "--mount", "postgres://readonly:pass@127.0.0.1:5432/demo",
         "--store", "./agent_sandbox.graft"
       ]
     }
@@ -161,9 +161,9 @@ Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_b
 
 | Category | Syntax | Description |
 | :--- | :--- | :--- |
-| **Mount & Freeze** | `MOUNT PG '<uri>' [SCHEMA '<name>']` | Mount PG schema & primary keys (0 rows copied) |
-| | `SHOW PG TABLES` | List mounted PG overlay tables, PKs, and freeze status |
-| | `FREEZE TABLE <tbl>` | Materialize PG table + branch delta into local CoW columnar storage |
+| **Mount & Freeze** | `MOUNT '<uri>' [SCHEMA '<name>']` | Mount upstream schema & primary keys (0 rows copied; auto-detects engine from URI) |
+| | `SHOW MOUNTED TABLES` | List mounted overlay tables, PKs, and freeze status |
+| | `FREEZE TABLE <tbl>` | Materialize upstream table + branch delta into local CoW columnar storage |
 | **Branching (CoW)** | `CREATE BRANCH <name> [FROM <ref>]` | Create O(1) zero-copy branch |
 | | `USE BRANCH <name>` | Switch active branch |
 | | `SHOW BRANCHES` / `SHOW BRANCH LOG [<ref>]` | Inspect branches and Commit DAG history |
@@ -174,8 +174,8 @@ Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_b
 | **Diff & 3-Way Merge** | `SELECT * FROM DIFF('<from>', '<to>' [, '<tbl>'])` | Fast delta-only row diff (`ADDED` / `MODIFIED` / `DELETED`) |
 | | `MERGE BRANCH <src> [WITH STRATEGY '<abort\|ours\|theirs>']` | LCA-based PK 3-way merge with 2-parent merge commit |
 | | `SELECT * FROM merge_conflicts()` | Inspect unresolved conflicts from the last `MERGE BRANCH` |
-| **Safe Write-Back** | `EXPORT PATCH FROM <base> TO <target> [TABLE '<tbl>']` | Generate idempotent, OCC-guarded PostgreSQL SQL patch |
-| | `PUSH BRANCH <ref> TO PG [USING '<uri>'] [TABLE '<tbl>']` | Single-TX atomic push with live SHA-256 OCC hash check & auto-rollback |
+| **Safe Write-Back** | `EXPORT PATCH FROM <base> TO <target> [TABLE '<tbl>']` | Generate idempotent, OCC-guarded SQL patch |
+| | `PUSH BRANCH <ref> [TO '<uri>'] [TABLE '<tbl>']` | Single-TX atomic push with live SHA-256 OCC hash check & auto-rollback |
 
 ---
 
@@ -185,11 +185,11 @@ Measured locally on Windows 11 (MSVC 19.44 `reldebug`) against a live **PostgreS
 
 | Operation | Result | Notes |
 | :--- | ---: | :--- |
-| `MOUNT PG` (50,000-row PG table) | **205.8 ms** | **0 rows copied** (`780 KB` store file) |
+| `MOUNT` (50,000-row upstream table) | **205.8 ms** | **0 rows copied** (`780 KB` store file) |
 | `CREATE BRANCH` (avg / median of 20) | **5.66 ms / 5.37 ms** | Includes durable CoW superblock checkpoint |
 | `USE BRANCH` switch (avg of 10) | **5.22 ms** | Instant catalog & metadata pointer reload |
-| `DIFF('main', 'exp_10')` (100 changed rows / 50K) | **6.12 ms** | **0 queries sent to PostgreSQL** |
-| Live PG Overlay `GROUP BY` (50K rows) | **220.7 ms** | Streamed via PG Wire v3 + local delta merge |
+| `DIFF('main', 'exp_10')` (100 changed rows / 50K) | **6.12 ms** | **0 queries sent to upstream** |
+| Live Overlay `GROUP BY` (50K rows) | **220.7 ms** | Streamed via wire overlay + local delta merge |
 | `FREEZE TABLE` (50K rows) | **207.5 ms** | One-time snapshot to DuckDB columnar CoW |
 | Frozen DuckDB `GROUP BY` (50K rows) | **5.57 ms** | **39.7x faster** & works 100% offline |
 
@@ -202,7 +202,7 @@ Measured locally on Windows 11 (MSVC 19.44 `reldebug`) against a live **PostgreS
 cmake --preset reldebug
 cmake --build build/reldebug --target graft unittest
 
-# Run all Graft C++ test suites (M1 CoW kernel, M2 PG Overlay, M3 Diff/Merge/Push, M4 PG Wire Server)
+# Run all Graft C++ test suites (M1 CoW kernel, M2 Overlay, M3 Diff/Merge/Push, M4 Wire Server)
 ./build/reldebug/test/unittest "test/sql/branch/*"
 ./build/reldebug/test/unittest "[pg_overlay]"
 ./build/reldebug/test/unittest "[pg_diff_merge_push]"
@@ -219,13 +219,12 @@ python scripts/graft/benchmark_graft.py
 
 ## Roadmap
 
-- **v0.1 (Current)**: Single-file CoW branching kernel, zero-dependency PG Wire v3 client & proxy server, PK-anchored PG Overlay, `DIFF`, LCA 3-way `MERGE`, OCC `EXPORT PATCH` / `PUSH`, `FREEZE TABLE`, ClickHouse-style CLI, and AI Agent MCP server.
-- **v0.2**: PG Logical Replication CDC (`pgoutput`) for live-frozen synchronization, logical key declarations (`SET KEY`) for keyless tables, extended `pg_catalog` reflection for GUI clients (DBeaver/DataGrip/pgAdmin).
-- **v0.3**: Remote branch push/pull over S3/object storage & multi-engine adapters (MySQL, Iceberg, Parquet).
+- **v0.1 (Current)**: Single-file CoW branching kernel, PostgreSQL engine adapter & wire proxy, database-agnostic `MOUNT` / `SHOW MOUNTED TABLES` / `PUSH BRANCH` SQL, `DIFF`, LCA 3-way `MERGE`, OCC `EXPORT PATCH`, `FREEZE TABLE`, ClickHouse-style CLI, and AI Agent MCP server.
+- **v0.2**: Logical replication CDC for live-frozen synchronization, logical key declarations (`SET KEY`) for keyless tables, extended catalog reflection for GUI clients (DBeaver/DataGrip/pgAdmin).
+- **v0.3**: Remote branch push/pull over S3/object storage & multi-engine adapters (**MySQL, SQLite, Apache Iceberg, Parquet**).
 
 ---
 
 ## License & Attribution
 
 Graft is built on top of [DuckDB 2.0 LTS (`v2.0-cyanoptera`)](https://github.com/duckdb/duckdb) and is released under the [MIT License](LICENSE).
-
