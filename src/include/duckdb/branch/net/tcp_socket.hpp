@@ -40,6 +40,8 @@ public:
 	static bool IsLoopbackHost(const string &host);
 
 	bool IsValid() const;
+	//! Returns true if the socket is invalid, closed/errored, or has unexpected readable bytes while idle.
+	bool IsIdleReadableOrClosed() const;
 	void Close();
 	void Shutdown();
 	intptr_t NativeHandle() const {

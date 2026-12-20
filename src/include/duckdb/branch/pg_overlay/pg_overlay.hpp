@@ -16,6 +16,8 @@
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/table_function.hpp"
 
+#include <deque>
+
 namespace duckdb {
 
 class BuiltinFunctions;
@@ -35,6 +37,11 @@ struct PgOverlayTagKeys {
 	static constexpr const char *PK_COLS = "pgbranch_pk";
 	static constexpr const char *PG_COLS = "pgbranch_pg_cols";
 	static constexpr const char *NATIVE_TYPES = "graft_native_types";
+	static constexpr const char *ICEBERG_TABLE_LOC = "graft_iceberg_loc";
+	static constexpr const char *ICEBERG_METADATA_LOC = "graft_iceberg_meta_loc";
+	static constexpr const char *ICEBERG_SNAPSHOT_ID = "graft_iceberg_snapshot_id";
+	static constexpr const char *ICEBERG_SCHEMA_ID = "graft_iceberg_schema_id";
+	static constexpr const char *ICEBERG_REF = "graft_iceberg_ref";
 };
 
 struct PgOverlayTableConfig {
@@ -47,6 +54,11 @@ struct PgOverlayTableConfig {
 	vector<string> pg_columns;
 	//! Lower-case upstream type names parallel to pg_columns (empty entries when unknown).
 	vector<string> native_types;
+	string iceberg_table_loc;
+	string iceberg_metadata_loc;
+	int64_t iceberg_snapshot_id = -1;
+	int32_t iceberg_schema_id = 0;
+	string iceberg_ref;
 	bool is_frozen = false;
 
 	bool HasPrimaryKey() const {
@@ -86,6 +98,8 @@ struct PgMountTableResult {
 	idx_t column_count = 0;
 	string pk_columns;
 	bool is_frozen = false;
+	string source_engine;
+	string source_uri;
 };
 
 //! Thread-safe registry mapping synthetic row_t IDs emitted by PgOverlayScan to PK + old row metadata for DML sinks.
@@ -101,6 +115,7 @@ private:
 	mutex lock;
 	int64_t next_row_id = 1;
 	unordered_map<row_t, PgOverlayDmlRow> rows;
+	std::deque<row_t> insertion_order;
 };
 
 struct PgOverlayHelpers {
@@ -139,6 +154,7 @@ struct PgOverlayManager {
 	static vector<PgMountTableResult> MountPg(ClientContext &context, const string &conn_str,
 	                                          const string &schema_override = "", const string &table_filter = "");
 	static idx_t FreezeTable(ClientContext &context, const string &table_name);
+	static PgMountTableResult SetTableKey(ClientContext &context, const string &table_name, const string &key_cols_csv);
 	static vector<PgMountTableResult> ListPgTables(ClientContext &context);
 	static void RegisterFunctions(BuiltinFunctions &set);
 };

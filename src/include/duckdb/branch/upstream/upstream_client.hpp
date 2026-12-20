@@ -18,7 +18,7 @@
 
 namespace duckdb {
 
-enum class UpstreamEngineType : uint8_t { POSTGRES = 0, MYSQL = 1 };
+enum class UpstreamEngineType : uint8_t { POSTGRES = 0, MYSQL = 1, ICEBERG = 2 };
 
 string UpstreamEngineTypeToString(UpstreamEngineType type);
 UpstreamEngineType UpstreamEngineTypeFromString(const string &name);
@@ -32,6 +32,7 @@ struct UpstreamConnectionParams {
 	string password;
 	string database = "postgres";
 	string schema = "public";
+	string raw_uri;
 
 	static UpstreamConnectionParams Parse(const string &conn_str);
 	string ToRedactedString() const;
@@ -127,6 +128,9 @@ public:
 
 	virtual void Connect() = 0;
 	virtual bool IsConnected() const = 0;
+	virtual bool IsSocketHealthy() const {
+		return IsConnected();
+	}
 	virtual void Close() = 0;
 	virtual const UpstreamDialect &Dialect() const = 0;
 

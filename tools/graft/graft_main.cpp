@@ -81,7 +81,7 @@ Usage:
   graft serve [options]              Start wire-protocol proxy server (PostgreSQL v3 or MySQL 8.0 v10)
 
 Options:
-  --mount <uri>          Upstream database URI (postgres://... or mysql://...)
+  --mount <uri>          Upstream URI (postgres://..., mysql://..., iceberg://..., iceberg+rest://...)
   --store <path>         Local Graft CoW branch store file (default: ./graft.db)
   --schema <name>        Upstream schema/database override (PG default: public, MySQL default: URI database)
   --protocol <mode>      Wire proxy protocol for 'graft serve': auto | pg | mysql (default: auto)
@@ -101,7 +101,8 @@ Interactive dot-commands:
 
 void PrintCheatSheet() {
 	std::cout << R"(Graft SQL Cheat Sheet:
-  MOUNT '<uri>' [SCHEMA '<name>'];                -- Mount upstream database (0 rows copied)
+  MOUNT '<uri>' [SCHEMA '<name>'];                -- Mount PG, MySQL, or Iceberg upstream (0 rows copied)
+  SELECT * FROM set_table_key('tbl', 'id');       -- Declare logical key for keyless tables (e.g. Iceberg)
   SHOW MOUNTED TABLES;                            -- Inspect mounted upstream tables
   SHOW BRANCHES;                                  -- List all CoW branches
   CREATE BRANCH exp_1;                            -- O(1) zero-copy branch (< 6ms)
@@ -362,7 +363,12 @@ string DetectMountedDbName(Connection &con, const string &mount_uri, const strin
 	if (!mount_uri.empty()) {
 		try {
 			auto parsed = UpstreamConnectionParams::Parse(mount_uri);
-			if (parsed.engine == UpstreamEngineType::MYSQL) {
+			if (parsed.engine == UpstreamEngineType::ICEBERG) {
+				if (!mount_schema.empty()) {
+					return mount_schema;
+				}
+				return !parsed.database.empty() ? parsed.database : "iceberg";
+			} else if (parsed.engine == UpstreamEngineType::MYSQL) {
 				if (!mount_schema.empty()) {
 					return mount_schema;
 				}

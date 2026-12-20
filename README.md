@@ -1,7 +1,7 @@
 # Graft — Git-Style Branches Grafted Onto Any Running Database
 
 > **Zero migration. Zero database plugins. Zero writes to production.**  
-> Point Graft at any live database (**PostgreSQL** today via RDS, Aurora, Supabase, Neon, or self-hosted; **MySQL, Iceberg, SQLite & Parquet** on the roadmap) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, fast delta `DIFF`, LCA 3-way `MERGE`, OCC-guarded `EXPORT PATCH` / `PUSH BRANCH`, and a drop-in wire proxy** for `psql`, `psycopg`, DBeaver, and AI Agents.
+> Point Graft at any live database or lakehouse (**PostgreSQL**, **MySQL 8.0**, and **Apache Iceberg v1/v2 Local & REST Catalog** today; **SQLite & Parquet** on the roadmap) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, fast delta `DIFF`, LCA 3-way `MERGE`, OCC-guarded `EXPORT PATCH` / `PUSH BRANCH`, and a drop-in wire proxy** for `psql`, `mysql`, `psycopg`, DBeaver, and AI Agents.
 
 Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
 
@@ -43,7 +43,7 @@ flowchart TD
         Blocks["Immutable Sealed MetadataBlocks + Mark-and-Sweep GC (VACUUM BRANCHES)"]
     end
 
-    Upstream[("Any Running Database (v0.1: PostgreSQL · Roadmap: MySQL / Iceberg / Parquet)")]
+    Upstream[("Any Running Database / Lakehouse (PostgreSQL · MySQL 8.0 · Apache Iceberg v1/v2)")]
 
     CLI --> PEG
     Wire --> PEG
@@ -161,7 +161,8 @@ Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_b
 
 | Category | Syntax | Description |
 | :--- | :--- | :--- |
-| **Mount & Freeze** | `MOUNT '<uri>' [SCHEMA '<name>']` | Mount upstream schema & primary keys (0 rows copied; auto-detects engine from URI) |
+| **Mount & Freeze** | `MOUNT '<uri>' [SCHEMA '<name>']` | Mount upstream schema & primary keys (`postgres://`, `mysql://`, `iceberg://`, `iceberg+rest://`; 0 rows copied) |
+| | `SELECT * FROM set_table_key('<tbl>', '<cols>')` | Declare logical primary key columns for keyless tables (e.g. Iceberg tables without `identifier-field-ids`) |
 | | `SHOW MOUNTED TABLES` | List mounted overlay tables, PKs, and freeze status |
 | | `FREEZE TABLE <tbl>` | Materialize upstream table + branch delta into local CoW columnar storage |
 | **Branching (CoW)** | `CREATE BRANCH <name> [FROM <ref>]` | Create O(1) zero-copy branch |
@@ -202,14 +203,21 @@ Measured locally on Windows 11 (MSVC 19.44 `reldebug`) against a live **PostgreS
 cmake --preset reldebug
 cmake --build build/reldebug --target graft unittest
 
-# Run all Graft C++ test suites (M1 CoW kernel, M2 Overlay, M3 Diff/Merge/Push, M4 Wire Server)
+# Run all Graft C++ test suites (M1 CoW kernel, PG, MySQL, Native Iceberg, Wire Servers)
 ./build/reldebug/test/unittest "test/sql/branch/*"
 ./build/reldebug/test/unittest "[pg_overlay]"
 ./build/reldebug/test/unittest "[pg_diff_merge_push]"
 ./build/reldebug/test/unittest "[graft_pg_server]"
+./build/reldebug/test/unittest "[mysql_overlay]"
+./build/reldebug/test/unittest "[mysql_diff_merge_push]"
+./build/reldebug/test/unittest "[graft_mysql_server]"
+./build/reldebug/test/unittest "[iceberg_overlay]"
+./build/reldebug/test/unittest "[iceberg_diff_merge_push]"
 
-# Run live PostgreSQL 17 + psycopg v3 + psql + MCP integration test
+# Run live integration tests (PostgreSQL, MySQL, Iceberg REST Catalog + PG Wire Proxy)
 python scripts/graft/test_psycopg_integration.py
+python scripts/graft/test_mysql_integration.py
+python scripts/graft/test_iceberg_integration.py
 
 # Run 50K-row benchmark suite
 python scripts/graft/benchmark_graft.py
@@ -219,9 +227,9 @@ python scripts/graft/benchmark_graft.py
 
 ## Roadmap
 
-- **v0.1 (Current)**: Single-file CoW branching kernel, PostgreSQL engine adapter & wire proxy, database-agnostic `MOUNT` / `SHOW MOUNTED TABLES` / `PUSH BRANCH` SQL, `DIFF`, LCA 3-way `MERGE`, OCC `EXPORT PATCH`, `FREEZE TABLE`, ClickHouse-style CLI, and AI Agent MCP server.
-- **v0.2**: Logical replication CDC for live-frozen synchronization, logical key declarations (`SET KEY`) for keyless tables, extended catalog reflection for GUI clients (DBeaver/DataGrip/pgAdmin).
-- **v0.3**: Remote branch push/pull over S3/object storage & multi-engine adapters (**MySQL, SQLite, Apache Iceberg, Parquet**).
+- **v0.1 (Current)**: Single-file CoW branching kernel, PostgreSQL, MySQL 8.0, and zero-dependency **Apache Iceberg v1/v2 (Local & REST Catalog)** engine adapters, PG Wire v3 & MySQL Wire v10 proxies, database-agnostic `MOUNT` / `set_table_key` / `SHOW MOUNTED TABLES` / `PUSH BRANCH` SQL, `DIFF`, LCA 3-way `MERGE`, OCC `EXPORT PATCH`, `FREEZE TABLE`, ClickHouse-style CLI, and AI Agent MCP server.
+- **v0.2**: Logical replication CDC for live-frozen synchronization, first-class `SET KEY` DDL syntax, extended catalog reflection for GUI clients (DBeaver/DataGrip/pgAdmin).
+- **v0.3**: Remote branch push/pull over S3/object storage & additional adapters (**SQLite, Parquet, Delta Lake**).
 
 ---
 

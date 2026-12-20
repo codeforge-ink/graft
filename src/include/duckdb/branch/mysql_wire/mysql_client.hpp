@@ -22,6 +22,7 @@ public:
 
 	void Connect() override;
 	bool IsConnected() const override;
+	bool IsSocketHealthy() const override;
 	void Close() override;
 	const UpstreamDialect &Dialect() const override;
 

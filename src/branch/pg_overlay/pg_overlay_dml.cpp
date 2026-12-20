@@ -73,7 +73,7 @@ SourceResultType PhysicalPgOverlayInsert::GetDataInternal(ExecutionContext &cont
                                                           OperatorSourceInput &input) const {
 	auto &gstate = sink_state->Cast<PgOverlayDmlGlobalState>();
 	chunk.SetValue(0, 0, Value::BIGINT(gstate.affected_count));
-	chunk.SetCardinality(1);
+	chunk.SetChildCardinality(1);
 	return SourceResultType::FINISHED;
 }
 
@@ -92,8 +92,9 @@ unique_ptr<GlobalSinkState> PhysicalPgOverlayDelete::GetGlobalSinkState(ClientCo
 	InitDmlGlobalState(context, table, *state);
 	if (!state->cfg.HasPrimaryKey()) {
 		throw InvalidInputException(
-		    "PG overlay table \"%s\" has no PRIMARY KEY; run FREEZE TABLE %s before DELETE or UPDATE",
-		    state->cfg.local_table_name, state->cfg.local_table_name);
+		    "Overlay table \"%s\" has no PRIMARY KEY; declare a logical key via set_table_key('%s', '<col>') or "
+		    "run FREEZE TABLE %s before DELETE or UPDATE",
+		    state->cfg.local_table_name, state->cfg.local_table_name, state->cfg.local_table_name);
 	}
 	return std::move(state);
 }
@@ -123,7 +124,7 @@ SourceResultType PhysicalPgOverlayDelete::GetDataInternal(ExecutionContext &cont
                                                           OperatorSourceInput &input) const {
 	auto &gstate = sink_state->Cast<PgOverlayDmlGlobalState>();
 	chunk.SetValue(0, 0, Value::BIGINT(gstate.affected_count));
-	chunk.SetCardinality(1);
+	chunk.SetChildCardinality(1);
 	return SourceResultType::FINISHED;
 }
 
@@ -145,8 +146,9 @@ unique_ptr<GlobalSinkState> PhysicalPgOverlayUpdate::GetGlobalSinkState(ClientCo
 	InitDmlGlobalState(context, table, *state);
 	if (!state->cfg.HasPrimaryKey()) {
 		throw InvalidInputException(
-		    "PG overlay table \"%s\" has no PRIMARY KEY; run FREEZE TABLE %s before DELETE or UPDATE",
-		    state->cfg.local_table_name, state->cfg.local_table_name);
+		    "Overlay table \"%s\" has no PRIMARY KEY; declare a logical key via set_table_key('%s', '<col>') or "
+		    "run FREEZE TABLE %s before DELETE or UPDATE",
+		    state->cfg.local_table_name, state->cfg.local_table_name, state->cfg.local_table_name);
 	}
 	return std::move(state);
 }
@@ -174,7 +176,7 @@ SinkResultType PhysicalPgOverlayUpdate::Sink(ExecutionContext &context, DataChun
 			update_chunk.data[i].Reference(chunk.data[binding.Index()]);
 		}
 	}
-	update_chunk.SetCardinality(chunk.size());
+	update_chunk.SetChildCardinality(chunk.size());
 
 	auto &row_id_vec = chunk.data[chunk.ColumnCount() - 1];
 	auto &table_cols = table.GetColumns();
@@ -216,7 +218,7 @@ SourceResultType PhysicalPgOverlayUpdate::GetDataInternal(ExecutionContext &cont
                                                           OperatorSourceInput &input) const {
 	auto &gstate = sink_state->Cast<PgOverlayDmlGlobalState>();
 	chunk.SetValue(0, 0, Value::BIGINT(gstate.affected_count));
-	chunk.SetCardinality(1);
+	chunk.SetChildCardinality(1);
 	return SourceResultType::FINISHED;
 }
 

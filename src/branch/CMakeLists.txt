@@ -7,10 +7,14 @@ add_library_unity(
   branch_diff_merge.cpp
   net/tcp_socket.cpp
   upstream/upstream_client.cpp
+  upstream/upstream_pool.cpp
   pg_wire/pg_protocol.cpp
   pg_wire/pg_client.cpp
   mysql_wire/mysql_protocol.cpp
   mysql_wire/mysql_client.cpp
+  iceberg/avro_ocf.cpp
+  iceberg/iceberg_metadata.cpp
+  iceberg/iceberg_client.cpp
   pg_overlay/pg_overlay.cpp
   pg_overlay/pg_overlay_dml.cpp
   server/session_runner.cpp

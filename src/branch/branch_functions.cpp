@@ -71,7 +71,7 @@ static void CreateBranchFunction(ClientContext &context, TableFunctionInput &dat
 	output.SetValue(0, 0, Value(ref.name));
 	output.SetValue(1, 0, Value::UBIGINT(ref.head_commit_id));
 	output.SetValue(2, 0, Value::TIMESTAMP(ref.created_at));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -104,7 +104,7 @@ static void UseBranchFunction(ClientContext &context, TableFunctionInput &data_p
 
 	output.SetValue(0, 0, Value(ref.name));
 	output.SetValue(1, 0, Value::UBIGINT(ref.head_commit_id));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -150,7 +150,7 @@ static void CommitBranchFunction(ClientContext &context, TableFunctionInput &dat
 	output.SetValue(1, 0, Value(bm.GetActiveBranch()));
 	output.SetValue(2, 0, Value(commit.message));
 	output.SetValue(3, 0, Value::TIMESTAMP(commit.timestamp));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -176,7 +176,7 @@ static void DropBranchFunction(ClientContext &context, TableFunctionInput &data_
 	storage.GetBranchManager().DropBranch(context, bind.branch_name);
 
 	output.SetValue(0, 0, Value(bind.branch_name));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -211,7 +211,7 @@ static void ResetBranchFunction(ClientContext &context, TableFunctionInput &data
 
 	output.SetValue(0, 0, Value(ref.name));
 	output.SetValue(1, 0, Value::UBIGINT(ref.head_commit_id));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -258,7 +258,7 @@ static void BranchGCFunction(ClientContext &context, TableFunctionInput &data_p,
 	output.SetValue(3, 0, Value::UBIGINT(stats.reclaimed_blocks));
 	output.SetValue(4, 0, Value::UBIGINT(stats.reachable_commits));
 	output.SetValue(5, 0, Value::UBIGINT(stats.pruned_commits));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -303,7 +303,7 @@ static void ListBranchesFunction(ClientContext &context, TableFunctionInput &dat
 		output.SetValue(3, count, Value::TIMESTAMP(ref.created_at));
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 //===--------------------------------------------------------------------===//
@@ -362,7 +362,7 @@ static void BranchLogFunction(ClientContext &context, TableFunctionInput &data_p
 		output.SetValue(4, count, Value::TIMESTAMP(commit.timestamp));
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 static unique_ptr<GlobalTableFunctionState> SingleRowInit(ClientContext &context, TableFunctionInitInput &input) {

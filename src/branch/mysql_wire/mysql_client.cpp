@@ -17,6 +17,10 @@ bool MysqlClient::IsConnected() const {
 	return connected && sock.IsValid();
 }
 
+bool MysqlClient::IsSocketHealthy() const {
+	return IsConnected() && !sock.IsIdleReadableOrClosed();
+}
+
 void MysqlClient::Close() {
 	if (connected && sock.IsValid()) {
 		try {

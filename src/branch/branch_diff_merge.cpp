@@ -1,8 +1,10 @@
 #include "duckdb/branch/branch_diff_merge.hpp"
 
 #include "duckdb/branch/branch_manager.hpp"
+#include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
+#include "duckdb/branch/upstream/upstream_pool.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -894,8 +896,19 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 		return out;
 	}
 	const auto &patch_dialect = UpstreamFactory::GetDialect(patch_engine);
-	string begin_tx_sql = patch_dialect.BeginTransactionSql() + ";";
 	idx_t seq = 1;
+	if (patch_engine == UpstreamEngineType::ICEBERG) {
+		for (auto &s : ddl_stmts) {
+			s.seq = seq++;
+			out.push_back(std::move(s));
+		}
+		for (auto &s : dml_stmts) {
+			s.seq = seq++;
+			out.push_back(std::move(s));
+		}
+		return out;
+	}
+	string begin_tx_sql = patch_dialect.BeginTransactionSql() + ";";
 	if (patch_dialect.SupportsTransactionalDdl()) {
 		out.push_back({seq++, "", "TX", begin_tx_sql});
 		for (auto &s : ddl_stmts) {
@@ -1054,9 +1067,82 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 
 	for (auto &target_conn : conn_order) {
 		auto &items = groups.at(target_conn);
-		auto client = UpstreamFactory::CreateClient(target_conn);
-		const auto &dialect = client->Dialect();
-		client->Connect();
+		if (!items.empty() && items[0].cfg.engine == UpstreamEngineType::ICEBERG) {
+			auto ice_target_uri = IcebergUri::Parse(target_conn);
+			IcebergCatalogClient ice_client(ice_target_uri);
+			for (auto &item : items) {
+				auto &cfg = item.cfg;
+				auto &columns = item.table->GetColumns();
+				unordered_set<string> orig_col_set(cfg.pg_columns.begin(), cfg.pg_columns.end());
+
+				IcebergCommitRequest req;
+				req.namespace_name = cfg.pg_schema;
+				req.table_name = cfg.pg_table;
+				req.table_location = write_conn_override.empty() ? cfg.iceberg_table_loc : "";
+				if (!write_conn_override.empty() && !ice_target_uri.ref.empty()) {
+					req.target_ref = ice_target_uri.ref;
+				} else if (!cfg.iceberg_ref.empty()) {
+					req.target_ref = cfg.iceberg_ref;
+				} else {
+					req.target_ref = "main";
+				}
+				req.base_snapshot_id = cfg.iceberg_snapshot_id;
+				req.base_schema_id = cfg.iceberg_schema_id;
+				req.pk_columns = cfg.pk_columns;
+				req.orig_upstream_columns = cfg.pg_columns;
+
+				unordered_map<string, Value> col_defaults;
+				for (auto &col : columns.Physical()) {
+					const auto &cname = col.Name().GetIdentifierName();
+					req.active_columns.push_back(col.Copy());
+					if (!orig_col_set.count(cname)) {
+						req.added_columns.push_back(col.Copy());
+					}
+					if (col.HasDefaultValue() && col.DefaultValue().GetExpressionClass() == ExpressionClass::CONSTANT) {
+						auto dv = col.DefaultValue().Cast<ConstantExpression>().GetLiteral().ToValue();
+						col_defaults[cname] = dv.IsNull() ? Value(col.Type()) : dv.DefaultCastAs(col.Type());
+					} else {
+						col_defaults[cname] = Value(col.Type());
+					}
+				}
+
+				for (auto &op : item.dml_ops) {
+					IcebergCommitRowChange ch;
+					ch.pk_key = op.pk;
+					ch.orig_base_hash = op.orig_base_hash;
+					if (op.kind == PlannedDmlKind::DELETE_ROW) {
+						ch.kind = IcebergCommitRowChange::Kind::DELETE_ROW;
+						ch.orig_base_vals = op.row_vals;
+					} else {
+						ch.kind = (op.kind == PlannedDmlKind::INSERT) ? IcebergCommitRowChange::Kind::INSERT
+						                                              : IcebergCommitRowChange::Kind::UPDATE;
+						ch.new_row_vals = op.row_vals;
+						for (auto &col : columns.Physical()) {
+							const auto &cname = col.Name().GetIdentifierName();
+							if (ch.new_row_vals.find(cname) == ch.new_row_vals.end()) {
+								ch.new_row_vals[cname] = col_defaults[cname];
+							}
+						}
+					}
+					req.row_changes.push_back(std::move(ch));
+				}
+
+				auto commit_res = ice_client.CommitChanges(req);
+				BranchPushTableResult res;
+				res.table_name = item.table_name;
+				res.inserted_rows = commit_res.inserted_rows;
+				res.updated_rows = commit_res.updated_rows;
+				res.deleted_rows = commit_res.deleted_rows;
+				res.ddl_statements = commit_res.ddl_statements;
+				res.status = "PUSHED";
+				results.push_back(std::move(res));
+			}
+			continue;
+		}
+
+		auto lease = UpstreamConnectionPool::Acquire(context, target_conn);
+		auto *client = &lease.Client();
+		const auto &dialect = lease.Dialect();
 
 		auto build_select_list = [&](const vector<string> &cols) {
 			vector<string> quoted;
@@ -1145,6 +1231,7 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 
 		if (dialect.SupportsTransactionalDdl()) {
 			// Transactional DDL (PostgreSQL): execute DDL + OCC-checked DML in one atomic transaction.
+			lease.MarkDirty();
 			client->Query(dialect.BeginTransactionSql());
 			vector<BranchPushTableResult> group_results;
 			try {
@@ -1160,6 +1247,7 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 					group_results.push_back(std::move(res));
 				}
 				client->Query(dialect.CommitTransactionSql());
+				lease.MarkClean();
 			} catch (...) {
 				try {
 					client->Query(dialect.RollbackTransactionSql());
@@ -1198,6 +1286,7 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 				}
 			}
 
+			lease.MarkDirty();
 			vector<BranchPushTableResult> group_results(items.size());
 			idx_t applied_ddl_count = 0;
 			for (idx_t i = 0; i < items.size(); i++) {
@@ -1216,6 +1305,7 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 					group_results[i].status = "PUSHED";
 				}
 				client->Query(dialect.CommitTransactionSql());
+				lease.MarkClean();
 			} catch (const TransactionException &ex) {
 				try {
 					client->Query(dialect.RollbackTransactionSql());
@@ -1302,7 +1392,7 @@ static void DiffExecute(ClientContext &context, TableFunctionInput &data_p, Data
 		output.SetValue(4, count, r.to_is_null ? Value(LogicalType::VARCHAR) : Value(r.to_row));
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 // --- merge_branch(source_branch [, strategy]) ---
@@ -1358,7 +1448,7 @@ static void MergeExecute(ClientContext &context, TableFunctionInput &data_p, Dat
 	output.SetValue(4, 0, Value::UBIGINT(r.applied_changes));
 	output.SetValue(5, 0, Value::UBIGINT(r.conflict_count));
 	output.SetValue(6, 0, Value(r.status));
-	output.SetCardinality(1);
+	output.SetChildCardinality(1);
 }
 
 // --- merge_conflicts() ---
@@ -1403,7 +1493,7 @@ static void ConflictsExecute(ClientContext &context, TableFunctionInput &data_p,
 		output.SetValue(5, count, Value(r.resolution));
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 // --- export_patch(from_ref, to_ref [, table_name]) ---
@@ -1449,7 +1539,7 @@ static void PatchExecute(ClientContext &context, TableFunctionInput &data_p, Dat
 		output.SetValue(3, count, Value(r.sql));
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 // --- push_branch_to_pg(branch_ref [, write_conn [, table_name]]) ---
@@ -1509,7 +1599,7 @@ static void PushExecute(ClientContext &context, TableFunctionInput &data_p, Data
 		output.SetValue(5, count, Value(r.status));
 		count++;
 	}
-	output.SetCardinality(count);
+	output.SetChildCardinality(count);
 }
 
 } // namespace

@@ -334,6 +334,11 @@ TEST_CASE("Overlay: MOUNT, multi-branch CoW DML isolation, AT time-travel, rollb
 		auto show_res = con.Query("SHOW MOUNTED TABLES;");
 		REQUIRE_NO_FAIL(*show_res);
 		REQUIRE(show_res->RowCount() == 2);
+		REQUIRE(show_res->ColumnCount() == 8);
+		REQUIRE(show_res->Collection().GetValue(6, 0).GetValue<string>() == "postgres");
+		auto pg_source_uri = show_res->Collection().GetValue(7, 0).GetValue<string>();
+		REQUIRE(StringUtil::StartsWith(pg_source_uri, "postgres://"));
+		REQUIRE(pg_source_uri.find("secret") == string::npos);
 
 		// 2. Live SELECT with WHERE pushdown
 		auto sel_res = con.Query("SELECT name, price FROM products WHERE price > 20 ORDER BY id;");

@@ -18,6 +18,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -143,6 +144,41 @@ TcpSocket::~TcpSocket() {
 
 bool TcpSocket::IsValid() const {
 	return fd.load() != INVALID_FD;
+}
+
+bool TcpSocket::IsIdleReadableOrClosed() const {
+	intptr_t cur = fd.load();
+	if (cur == INVALID_FD) {
+		return true;
+	}
+#ifdef _WIN32
+	WSAPOLLFD pfd {};
+	pfd.fd = ToNative(cur);
+	pfd.events = POLLRDNORM;
+	int rc = WSAPoll(&pfd, 1, 0);
+	if (rc < 0) {
+		return true;
+	}
+	if (rc == 0) {
+		return false;
+	}
+	return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLRDNORM)) != 0;
+#else
+	struct pollfd pfd {};
+	pfd.fd = ToNative(cur);
+	pfd.events = POLLIN;
+	int rc;
+	do {
+		rc = poll(&pfd, 1, 0);
+	} while (rc < 0 && errno == EINTR);
+	if (rc < 0) {
+		return true;
+	}
+	if (rc == 0) {
+		return false;
+	}
+	return (pfd.revents & (POLLERR | POLLHUP | POLLNVAL | POLLIN)) != 0;
+#endif
 }
 
 void TcpSocket::ShutdownFd(intptr_t target_fd) {

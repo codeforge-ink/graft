@@ -101,6 +101,10 @@ bool PgClient::IsConnected() const {
 	return connected && sock.IsValid();
 }
 
+bool PgClient::IsSocketHealthy() const {
+	return IsConnected() && tx_status == 'I' && !sock.IsIdleReadableOrClosed();
+}
+
 void PgClient::Close() {
 	if (connected && sock.IsValid()) {
 		try {
@@ -111,6 +115,7 @@ void PgClient::Close() {
 	}
 	sock.Close();
 	connected = false;
+	tx_status = 'I';
 }
 
 string PgClient::FormatErrorResponse(const vector<uint8_t> &payload) {
@@ -140,9 +145,14 @@ string PgClient::FormatErrorResponse(const vector<uint8_t> &payload) {
 
 void PgClient::Connect() {
 	Close();
-	sock = PgSocket::Connect(params.host, params.port);
-	PerformHandshake();
-	connected = true;
+	try {
+		sock = PgSocket::Connect(params.host, params.port);
+		PerformHandshake();
+		connected = true;
+	} catch (...) {
+		Close();
+		throw;
+	}
 }
 
 void PgClient::HandleMD5Auth(const uint8_t salt[4]) {
@@ -273,6 +283,9 @@ void PgClient::PerformHandshake() {
 			}
 		} else if (msg.type == 'Z') {
 			// ReadyForQuery
+			if (!msg.payload.empty()) {
+				tx_status = static_cast<char>(msg.payload[0]);
+			}
 			return;
 		}
 		// Ignore 'S' (ParameterStatus), 'K' (BackendKeyData), 'N' (NoticeResponse)
@@ -285,6 +298,26 @@ PgQueryResult PgClient::Query(const string &sql) {
 	}
 	vector<uint8_t> payload;
 	PgWireCodec::WriteCString(payload, sql);
+
+	struct QueryInFlightGuard {
+		PgClient &client;
+		bool active = false;
+		explicit QueryInFlightGuard(PgClient &client_p) : client(client_p) {
+		}
+		~QueryInFlightGuard() {
+			if (active) {
+				client.Close();
+			}
+		}
+		void Arm() {
+			active = true;
+		}
+		void Disarm() {
+			active = false;
+		}
+	};
+	QueryInFlightGuard in_flight(*this);
+	in_flight.Arm();
 	sock.SendPgMessage('Q', payload);
 
 	PgQueryResult result;
@@ -333,6 +366,10 @@ PgQueryResult PgClient::Query(const string &sql) {
 		} else if (msg.type == 'E') {
 			error_msg = FormatErrorResponse(msg.payload);
 		} else if (msg.type == 'Z') {
+			if (!msg.payload.empty()) {
+				tx_status = static_cast<char>(msg.payload[0]);
+			}
+			in_flight.Disarm();
 			if (!error_msg.empty()) {
 				throw IOException(error_msg);
 			}

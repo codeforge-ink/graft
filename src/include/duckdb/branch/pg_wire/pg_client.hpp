@@ -54,6 +54,7 @@ public:
 
 	void Connect();
 	bool IsConnected() const;
+	bool IsSocketHealthy() const;
 	void Close();
 
 	//! Executes a Simple Query ('Q') and collects all result rows.
@@ -76,6 +77,7 @@ private:
 	PgConnectionParams params;
 	PgSocket sock;
 	bool connected = false;
+	char tx_status = 'I';
 };
 
 } // namespace duckdb
