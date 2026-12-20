@@ -11,6 +11,19 @@
 #include <algorithm>
 #include <cctype>
 
+#ifdef QUERY
+#undef QUERY
+#endif
+#ifdef STATUS
+#undef STATUS
+#endif
+#ifdef UPDATE
+#undef UPDATE
+#endif
+#ifdef NOERROR
+#undef NOERROR
+#endif
+
 namespace duckdb {
 
 using namespace duckdb_yyjson;

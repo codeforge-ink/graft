@@ -985,9 +985,13 @@ TEST_CASE("MySQL 8.0 Overlay: MOUNT, rich types, CI collation pushdown safety, C
 		// Transaction ROLLBACK reverts overlay delta cleanly
 		REQUIRE_NO_FAIL(*con.Query("BEGIN TRANSACTION;"));
 		REQUIRE_NO_FAIL(*con.Query("DELETE FROM products WHERE id = 3;"));
-		REQUIRE(CHECK_COLUMN(con.Query("SELECT count(*) FROM products;"), 0, {2}));
+		auto cnt_before_rb = con.Query("SELECT count(*) FROM products;");
+		REQUIRE_NO_FAIL(*cnt_before_rb);
+		REQUIRE(CHECK_COLUMN(cnt_before_rb, 0, {2}));
 		REQUIRE_NO_FAIL(*con.Query("ROLLBACK;"));
-		REQUIRE(CHECK_COLUMN(con.Query("SELECT count(*) FROM products;"), 0, {3}));
+		auto cnt_after_rb = con.Query("SELECT count(*) FROM products;");
+		REQUIRE_NO_FAIL(*cnt_after_rb);
+		REQUIRE(CHECK_COLUMN(cnt_after_rb, 0, {3}));
 
 		// Keyless table guardrail
 		REQUIRE_NO_FAIL(*con.Query("INSERT INTO no_pk_log VALUES ('local_event_2');"));

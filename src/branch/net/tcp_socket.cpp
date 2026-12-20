@@ -40,6 +40,7 @@
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #endif
 #endif
 
@@ -149,6 +150,7 @@ void SendRawAll(const atomic<intptr_t> &fd, const void *data, idx_t len) {
 	}
 }
 
+#ifdef _WIN32
 bool RecvRawSome(const atomic<intptr_t> &fd, const atomic<bool> *cancel_flag, vector<uint8_t> &out_buf) {
 	uint8_t tmp[16384];
 	while (true) {
@@ -182,15 +184,16 @@ bool RecvRawSome(const atomic<intptr_t> &fd, const atomic<bool> *cancel_flag, ve
 		return true;
 	}
 }
+#endif
 
 } // namespace
 
 struct TlsContextState {
+	bool handshake_done = false;
 #ifdef _WIN32
 	bool is_server = false;
 	bool has_cred = false;
 	bool has_ctxt = false;
-	bool handshake_done = false;
 	bool verify_peer = true;
 	bool verify_hostname = true;
 	string target_hostname;
@@ -241,7 +244,6 @@ struct TlsContextState {
 #elif defined(GRAFT_HAS_OPENSSL)
 	SSL_CTX *ctx = nullptr;
 	SSL *ssl = nullptr;
-	bool handshake_done = false;
 
 	~TlsContextState() {
 		if (ssl) {
@@ -703,7 +705,7 @@ void TcpSocket::StartTls(const string &hostname, bool verify_peer, bool verify_h
 		SSL_set_tlsext_host_name(st->ssl, hostname.c_str());
 		if (verify_peer && verify_hostname) {
 			if (IsIpAddressLiteral(hostname)) {
-				SSL_set1_ip_asc(st->ssl, hostname.c_str());
+				X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(st->ssl), hostname.c_str());
 			} else {
 				SSL_set1_host(st->ssl, hostname.c_str());
 			}
@@ -917,7 +919,7 @@ TcpSocket TcpSocket::Connect(const string &host, uint16_t port) {
 	hints.ai_socktype = SOCK_STREAM;
 	hints.ai_protocol = IPPROTO_TCP;
 
-	auto port_str = to_string(port);
+	auto port_str = std::to_string(port);
 	AddrInfoGuard guard;
 	int rc = getaddrinfo(host.c_str(), port_str.c_str(), &hints, &guard.res);
 	if (rc != 0 || !guard.res) {
@@ -960,7 +962,7 @@ intptr_t TcpSocket::Listen(const string &host, uint16_t port, uint16_t &out_boun
 	hints.ai_protocol = IPPROTO_TCP;
 	hints.ai_flags = AI_PASSIVE;
 
-	auto port_str = to_string(port);
+	auto port_str = std::to_string(port);
 	AddrInfoGuard guard;
 	const char *node = (bind_host.empty() || bind_host == "0.0.0.0") ? nullptr : bind_host.c_str();
 	if (!node) {

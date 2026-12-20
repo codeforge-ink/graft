@@ -726,8 +726,6 @@ void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unor
 	if (!commit.catalog_meta_block.IsValid()) {
 		return;
 	}
-	auto &block_manager = GetSingleFileBlockManager();
-	auto &metadata_manager = block_manager.GetMetadataManager();
 
 	auto tmp_catalog = make_uniq<DuckCatalog>(storage_manager.GetAttached());
 	tmp_catalog->Initialize(false);
