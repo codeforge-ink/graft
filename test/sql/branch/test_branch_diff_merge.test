@@ -1,0 +1,438 @@
+# name: test/sql/branch/test_branch_diff_merge.test
+# description: Test DIFF, MERGE BRANCH (3-way, conflicts, strategies, ADD COLUMN, planned_ddl rollback, NotImplementedException), FREEZE TABLE error message, and EXPORT PATCH on native PK tables
+# group: [branch]
+
+load {TEST_DIR}/branch_diff_merge.db
+
+# Seed base native PK table on main
+statement ok
+CREATE TABLE items (id INT PRIMARY KEY, name VARCHAR, price DOUBLE);
+
+statement ok
+INSERT INTO items VALUES (1, 'book', 10.0), (2, 'pen', 5.0), (3, 'lamp', 50.0);
+
+statement ok
+COMMIT BRANCH 'seed items';
+
+# FREEZE TABLE on a native (non-mounted) table must omit "PG" in its error message
+statement error
+FREEZE TABLE items;
+----
+<REGEX>:Invalid Input Error:.*not a mounted overlay table.*
+
+# Create branches feat_a and feat_b from main
+statement ok
+CREATE BRANCH feat_a;
+
+statement ok
+CREATE BRANCH feat_b;
+
+# Mutate disjoint rows on feat_a (update id=1, delete id=2, insert id=4)
+statement ok
+USE BRANCH feat_a;
+
+statement ok
+UPDATE items SET price = 12.5 WHERE id = 1;
+
+statement ok
+DELETE FROM items WHERE id = 2;
+
+statement ok
+INSERT INTO items VALUES (4, 'mug', 8.0);
+
+statement ok
+COMMIT BRANCH 'feat_a edits';
+
+# Verify DIFF from main to feat_a
+query TTT
+SELECT diff_type, pk_key, to_row IS NOT NULL FROM DIFF('main', 'feat_a', 'items') ORDER BY pk_key;
+----
+MODIFIED	["1"]	true
+DELETED	["2"]	false
+ADDED	["4"]	true
+
+# Verify EXPORT PATCH FROM main TO feat_a produces DML statements
+query ITT
+SELECT count(*) >= 3, min(stmt_type) <= max(stmt_type), 'items' FROM export_patch('main', 'feat_a', 'items') WHERE stmt_type IN ('UPDATE', 'DELETE', 'INSERT');
+----
+true	true	items
+
+statement ok
+EXPORT PATCH FROM main TO feat_a TABLE items;
+
+# Mutate disjoint row on feat_b (update id=3, insert id=5) and merge feat_a into feat_b cleanly
+statement ok
+USE BRANCH feat_b;
+
+statement ok
+UPDATE items SET price = 55.0 WHERE id = 3;
+
+statement ok
+INSERT INTO items VALUES (5, 'notebook', 15.0);
+
+statement ok
+COMMIT BRANCH 'feat_b edits';
+
+query TTIIIIT
+MERGE BRANCH feat_a;
+----
+feat_a	feat_b	2	11	3	0	MERGED
+
+query IRT
+SELECT id, price, name FROM items ORDER BY id;
+----
+1	12.5	book
+3	55.0	lamp
+4	8.0	mug
+5	15.0	notebook
+
+# Re-merging an already merged branch reports UP_TO_DATE
+query TTIIIIT
+MERGE BRANCH feat_a;
+----
+feat_a	feat_b	6	12	0	0	UP_TO_DATE
+
+# Test conflict detection (abort), merge_conflicts(), and planned_ddl rollback on conflict
+statement ok
+USE BRANCH main;
+
+statement ok
+CREATE BRANCH c_ours;
+
+statement ok
+CREATE BRANCH c_theirs;
+
+statement ok
+USE BRANCH c_theirs;
+
+statement ok
+ALTER TABLE items ADD COLUMN tag VARCHAR DEFAULT 'std';
+
+statement ok
+UPDATE items SET price = 99.0, tag = 'vip' WHERE id = 1;
+
+statement ok
+COMMIT BRANCH 'theirs schema + conflict';
+
+statement ok
+USE BRANCH c_ours;
+
+statement ok
+UPDATE items SET price = 77.0 WHERE id = 1;
+
+statement ok
+COMMIT BRANCH 'ours conflict';
+
+# Record head_commit_id before abort merge
+statement ok
+CREATE TEMP TABLE pre_merge_head AS SELECT head_commit_id AS cid FROM branches() WHERE branch_name = 'c_ours';
+
+# Merge with default abort strategy: must return CONFLICT, keep price=77.0, NOT apply ADD COLUMN, and NOT write a merge commit
+query TIT
+SELECT source_branch, conflict_count, status FROM merge_branch('c_theirs');
+----
+c_theirs	1	CONFLICT
+
+query TTTT
+SELECT table_name, pk_key, resolution, ours_row <> theirs_row FROM merge_conflicts();
+----
+items	["1"]	UNRESOLVED	true
+
+query R
+SELECT price FROM items WHERE id = 1;
+----
+77.0
+
+# Verify planned_ddl (column tag) was NOT applied when merge aborted on conflict
+statement error
+SELECT tag FROM items;
+----
+<REGEX>:Binder Error:.*tag.*
+
+# Verify no merge commit was written (CommitBranch pre-merge checkpoint may exist if dirty, so compare after clean commit)
+statement ok
+CREATE BRANCH clean_base FROM main;
+
+statement ok
+USE BRANCH clean_base;
+
+statement ok
+CREATE BRANCH clean_theirs FROM clean_base;
+
+statement ok
+USE BRANCH clean_theirs;
+
+statement ok
+ALTER TABLE items ADD COLUMN extra VARCHAR DEFAULT 'x';
+
+statement ok
+UPDATE items SET price = 111.0 WHERE id = 2;
+
+statement ok
+COMMIT BRANCH 'theirs clean';
+
+statement ok
+USE BRANCH clean_base;
+
+statement ok
+UPDATE items SET price = 222.0 WHERE id = 2;
+
+statement ok
+COMMIT BRANCH 'ours clean';
+
+query TIT
+SELECT source_branch, conflict_count, status FROM merge_branch('clean_theirs');
+----
+clean_theirs	1	CONFLICT
+
+query R
+SELECT price FROM items WHERE id = 2;
+----
+222.0
+
+query I
+SELECT count(*) FROM branch_log('clean_base') WHERE author = 'merge' OR message LIKE 'Merge branch%';
+----
+0
+
+statement error
+SELECT extra FROM items;
+----
+<REGEX>:Binder Error:.*extra.*
+
+# Test WITH STRATEGY ours on c_ours <- c_theirs (retains ours price=77.0, adds column tag from theirs)
+statement ok
+USE BRANCH c_ours;
+
+statement ok
+MERGE BRANCH c_theirs WITH STRATEGY ours;
+
+query TTT
+SELECT table_name, pk_key, resolution FROM merge_conflicts();
+----
+items	["1"]	OURS
+
+query IRT
+SELECT id, price, tag FROM items WHERE id = 1;
+----
+1	77.0	std
+
+# Test WITH STRATEGY theirs on a fresh branch
+statement ok
+CREATE BRANCH c_ours2 FROM main;
+
+statement ok
+USE BRANCH c_ours2;
+
+statement ok
+UPDATE items SET price = 44.0 WHERE id = 1;
+
+statement ok
+UPDATE items SET name = 'desk_lamp' WHERE id = 3;
+
+statement ok
+COMMIT BRANCH 'ours2';
+
+statement ok
+MERGE BRANCH c_theirs WITH STRATEGY theirs;
+
+query TTT
+SELECT table_name, pk_key, resolution FROM merge_conflicts();
+----
+items	["1"]	THEIRS
+
+query IRT
+SELECT id, price, tag FROM items WHERE id = 1;
+----
+1	99.0	vip
+
+query T
+SELECT name FROM items WHERE id = 3;
+----
+desk_lamp
+
+# Test schema evolution (ADD COLUMN) + concurrent non-conflicting UPDATE on untouched/different row
+statement ok
+USE BRANCH main;
+
+statement ok
+CREATE BRANCH evo_ours;
+
+statement ok
+CREATE BRANCH evo_theirs;
+
+statement ok
+USE BRANCH evo_theirs;
+
+statement ok
+ALTER TABLE items ADD COLUMN discount INT DEFAULT 5;
+
+statement ok
+UPDATE items SET discount = 20 WHERE id = 2;
+
+statement ok
+COMMIT BRANCH 'evo theirs';
+
+statement ok
+USE BRANCH evo_ours;
+
+statement ok
+UPDATE items SET price = 12.0 WHERE id = 1;
+
+statement ok
+COMMIT BRANCH 'evo ours';
+
+statement ok
+MERGE BRANCH evo_theirs;
+
+query IRI
+SELECT id, price, discount FROM items ORDER BY id;
+----
+1	12.0	5
+2	5.0	20
+3	50.0	5
+
+# Test NotImplementedException cases without writing a merge commit (author='merge' count stays 0)
+# 1) Keyless native table
+statement ok
+USE BRANCH main;
+
+statement ok
+CREATE TABLE keyless_tbl (a INT, b VARCHAR);
+
+statement ok
+INSERT INTO keyless_tbl VALUES (1, 'x');
+
+statement ok
+COMMIT BRANCH 'keyless base';
+
+statement ok
+CREATE BRANCH keyless_theirs;
+
+statement ok
+USE BRANCH keyless_theirs;
+
+statement ok
+INSERT INTO keyless_tbl VALUES (2, 'y');
+
+statement ok
+COMMIT BRANCH 'keyless theirs';
+
+statement ok
+USE BRANCH main;
+
+statement error
+MERGE BRANCH keyless_theirs;
+----
+<REGEX>:Not implemented Error:.*PRIMARY KEY.*
+
+statement error
+EXPORT PATCH FROM main TO keyless_theirs TABLE keyless_tbl;
+----
+<REGEX>:Not implemented Error:.*PRIMARY KEY.*
+
+query I
+SELECT count(*) FROM branch_log('main') WHERE author = 'merge';
+----
+0
+
+# 2) Added table on theirs (after dropping keyless_tbl so only PK tables remain)
+statement ok
+DROP TABLE keyless_tbl;
+
+statement ok
+COMMIT BRANCH 'drop keyless';
+
+statement ok
+CREATE BRANCH added_tbl_branch;
+
+statement ok
+USE BRANCH added_tbl_branch;
+
+statement ok
+CREATE TABLE new_tbl (id INT PRIMARY KEY, v INT);
+
+statement ok
+INSERT INTO new_tbl VALUES (1, 100);
+
+statement ok
+COMMIT BRANCH 'add new_tbl';
+
+statement ok
+USE BRANCH main;
+
+statement error
+MERGE BRANCH added_tbl_branch;
+----
+<REGEX>:Not implemented Error:.*added or dropped.*
+
+statement error
+EXPORT PATCH FROM main TO added_tbl_branch;
+----
+<REGEX>:Not implemented Error:.*added or dropped.*
+
+query I
+SELECT count(*) FROM branch_log('main') WHERE author = 'merge';
+----
+0
+
+# 3) Dropped table on theirs
+statement ok
+CREATE BRANCH drop_tbl_branch FROM main;
+
+statement ok
+USE BRANCH drop_tbl_branch;
+
+statement ok
+DROP TABLE items;
+
+statement ok
+COMMIT BRANCH 'drop items';
+
+statement ok
+USE BRANCH main;
+
+statement error
+MERGE BRANCH drop_tbl_branch;
+----
+<REGEX>:Not implemented Error:.*dropping table.*
+
+query I
+SELECT count(*) FROM branch_log('main') WHERE author = 'merge';
+----
+0
+
+# 4) Nested type (LIST) in native PK table
+statement ok
+CREATE TABLE nested_tbl (id INT PRIMARY KEY, tags INT[]);
+
+statement ok
+INSERT INTO nested_tbl VALUES (1, [1, 2]);
+
+statement ok
+COMMIT BRANCH 'nested base';
+
+statement ok
+CREATE BRANCH nested_theirs;
+
+statement ok
+USE BRANCH nested_theirs;
+
+statement ok
+INSERT INTO nested_tbl VALUES (2, [3, 4]);
+
+statement ok
+COMMIT BRANCH 'nested theirs';
+
+statement ok
+USE BRANCH main;
+
+statement error
+MERGE BRANCH nested_theirs;
+----
+<REGEX>:Not implemented Error:.*does not support column.*
+
+query I
+SELECT count(*) FROM branch_log('main') WHERE author = 'merge';
+----
+0

@@ -1,5 +1,6 @@
 #include "duckdb/branch/upstream/upstream_client.hpp"
 
+#include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/mysql_wire/mysql_client.hpp"
 #include "duckdb/branch/pg_wire/pg_client.hpp"
@@ -45,20 +46,16 @@ string UpstreamUrlDecode(const string &in) {
 }
 
 uint16_t ParsePort(const string &text) {
-	int64_t port = 0;
-	if (text.empty() || text.size() > 5) {
-		throw InvalidInputException("Invalid port \"%s\" in upstream connection string", text);
+	uint16_t port = SafeParseUint16(text, "port");
+	if (port == 0) {
+		throw InvalidInputException("Port 0 out of range in upstream connection string");
 	}
-	for (auto ch : text) {
-		if (ch < '0' || ch > '9') {
-			throw InvalidInputException("Invalid port \"%s\" in upstream connection string", text);
-		}
-		port = port * 10 + (ch - '0');
-	}
-	if (port <= 0 || port > 65535) {
-		throw InvalidInputException("Port %lld out of range in upstream connection string", port);
-	}
-	return static_cast<uint16_t>(port);
+	return port;
+}
+
+bool IsSecretUpstreamParam(const string &lower_key) {
+	return lower_key == "password" || lower_key == "token" || lower_key == "passfile" ||
+	       StringUtil::StartsWith(lower_key, "oauth2_");
 }
 
 struct SchemeEntry {
@@ -261,6 +258,8 @@ private:
 		out.password = p.password;
 		out.database = p.database;
 		out.schema = p.schema;
+		out.sslmode = p.sslmode;
+		out.extra_params = p.extra_params;
 		return out;
 	}
 
@@ -425,7 +424,7 @@ void UpstreamFactory::ValidateUriScheme(const string &conn_str) {
 	}
 	throw NotImplementedException(
 	    "Database engine scheme \"%s://\" is not yet supported in Graft (supported: postgres://, postgresql://, "
-	    "mysql://, mariadb://, tidb://, iceberg://, iceberg+rest://)",
+	    "mysql://, mariadb://, tidb://, iceberg://, iceberg+rest://, iceberg+http://, iceberg+https://)",
 	    scheme);
 }
 
@@ -544,6 +543,14 @@ UpstreamConnectionParams UpstreamConnectionParams::Parse(const string &conn_str)
 				auto v = UpstreamUrlDecode(pair.substr(eq + 1));
 				if (k == "schema" && !v.empty()) {
 					params.schema = v;
+				} else if (k == "sslmode" && !v.empty()) {
+					params.sslmode = v;
+				} else if (k == "password") {
+					if (params.password.empty()) {
+						params.password = v;
+					}
+				} else if (!IsSecretUpstreamParam(k) && !v.empty()) {
+					params.extra_params.emplace_back(k, v);
 				}
 			}
 		}
@@ -559,6 +566,8 @@ UpstreamConnectionParams UpstreamConnectionParams::Parse(const string &conn_str)
 	params.password = pg.password;
 	params.database = pg.database;
 	params.schema = pg.schema;
+	params.sslmode = pg.sslmode;
+	params.extra_params = pg.extra_params;
 	return params;
 }
 
@@ -570,12 +579,31 @@ string UpstreamConnectionParams::ToRedactedString() const {
 		return "iceberg://" + host;
 	}
 	if (engine == UpstreamEngineType::MYSQL) {
-		if (!schema.empty() && schema != database) {
-			return StringUtil::Format("mysql://%s@%s:%u/%s?schema=%s", user, host, port, database, schema);
+		string target_db = database.empty() ? schema : database;
+		string out = StringUtil::Format("mysql://%s@%s:%u/%s", user, host, port, target_db);
+		vector<string> q;
+		if (!schema.empty() && schema != target_db) {
+			q.push_back("schema=" + schema);
 		}
-		return StringUtil::Format("mysql://%s@%s:%u/%s", user, host, port, schema.empty() ? database : schema);
+		if (!sslmode.empty()) {
+			q.push_back("sslmode=" + sslmode);
+		}
+		for (auto &kv : extra_params) {
+			q.push_back(kv.first + "=" + kv.second);
+		}
+		if (!q.empty()) {
+			out += "?" + StringUtil::Join(q, "&");
+		}
+		return out;
 	}
-	return StringUtil::Format("postgres://%s@%s:%u/%s?schema=%s", user, host, port, database, schema);
+	string out = StringUtil::Format("postgres://%s@%s:%u/%s?schema=%s", user, host, port, database, schema);
+	if (!sslmode.empty()) {
+		out += "&sslmode=" + sslmode;
+	}
+	for (auto &kv : extra_params) {
+		out += "&" + kv.first + "=" + kv.second;
+	}
+	return out;
 }
 
 //===--------------------------------------------------------------------===//

@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / PGBranch
+//                         DuckDB
 //
 // duckdb/branch/pg_overlay/pg_overlay.hpp
 //
@@ -15,8 +15,7 @@
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/table_function.hpp"
-
-#include <deque>
+#include "duckdb/main/client_context_state.hpp"
 
 namespace duckdb {
 
@@ -27,15 +26,23 @@ class ColumnList;
 class DuckTableEntry;
 
 struct PgOverlayTagKeys {
-	static constexpr const char *SCHEMA_NAME = "__pgbranch";
-	static constexpr const char *IS_OVERLAY = "pgbranch_overlay";
-	static constexpr const char *IS_FROZEN = "pgbranch_frozen";
-	static constexpr const char *CONN_STR = "pgbranch_conn";
+	static constexpr const char *SCHEMA_NAME = "__graft";
+	static constexpr const char *LEGACY_SCHEMA_NAME = "__pgbranch";
+	static constexpr const char *IS_OVERLAY = "graft_overlay";
+	static constexpr const char *LEGACY_IS_OVERLAY = "pgbranch_overlay";
+	static constexpr const char *IS_FROZEN = "graft_frozen";
+	static constexpr const char *LEGACY_IS_FROZEN = "pgbranch_frozen";
+	static constexpr const char *CONN_STR = "graft_conn";
+	static constexpr const char *LEGACY_CONN_STR = "pgbranch_conn";
 	static constexpr const char *ENGINE = "graft_engine";
-	static constexpr const char *PG_SCHEMA = "pgbranch_pg_schema";
-	static constexpr const char *PG_TABLE = "pgbranch_pg_table";
-	static constexpr const char *PK_COLS = "pgbranch_pk";
-	static constexpr const char *PG_COLS = "pgbranch_pg_cols";
+	static constexpr const char *PG_SCHEMA = "graft_schema";
+	static constexpr const char *LEGACY_PG_SCHEMA = "pgbranch_pg_schema";
+	static constexpr const char *PG_TABLE = "graft_table";
+	static constexpr const char *LEGACY_PG_TABLE = "pgbranch_pg_table";
+	static constexpr const char *PK_COLS = "graft_pk";
+	static constexpr const char *LEGACY_PK_COLS = "pgbranch_pk";
+	static constexpr const char *PG_COLS = "graft_cols";
+	static constexpr const char *LEGACY_PG_COLS = "pgbranch_pg_cols";
 	static constexpr const char *NATIVE_TYPES = "graft_native_types";
 	static constexpr const char *ICEBERG_TABLE_LOC = "graft_iceberg_loc";
 	static constexpr const char *ICEBERG_METADATA_LOC = "graft_iceberg_meta_loc";
@@ -102,20 +109,27 @@ struct PgMountTableResult {
 	string source_uri;
 };
 
-//! Thread-safe registry mapping synthetic row_t IDs emitted by PgOverlayScan to PK + old row metadata for DML sinks.
-class PgOverlayDmlRegistry {
+//! Per-ClientContext registry mapping synthetic row_t IDs emitted by PgOverlayScan to PK + old row metadata.
+//! Protected by an internal mutex for parallel scan execution and auto-cleared in QueryEnd().
+class PgOverlayContextState : public ClientContextState {
 public:
-	static PgOverlayDmlRegistry &Get();
+	static constexpr const char *STATE_KEY = "pg_overlay_context_state";
+
+	static PgOverlayContextState &Get(ClientContext &context);
 
 	row_t RegisterRow(PgOverlayDmlRow row);
+	void RegisterRows(vector<PgOverlayDmlRow> &batch, vector<row_t> &out_ids);
 	bool TryGetRow(row_t row_id, PgOverlayDmlRow &out_row);
-	void ClearTableRows();
+	void Clear();
+
+	void QueryEnd() override {
+		Clear();
+	}
 
 private:
 	mutex lock;
 	int64_t next_row_id = 1;
 	unordered_map<row_t, PgOverlayDmlRow> rows;
-	std::deque<row_t> insertion_order;
 };
 
 struct PgOverlayHelpers {
@@ -137,11 +151,15 @@ struct PgOverlayHelpers {
 	static vector<pair<string, LogicalType>> MapUpstreamColumns(const UpstreamQueryResult &res,
 	                                                            const ColumnList &columns);
 
-	//! Reads the current net per-PK delta map from __pgbranch.__delta_<T> in the given catalog.
+	//! Looks up __graft.__delta_<T> (or legacy __pgbranch.__delta_<T>) in the given catalog.
+	static optional_ptr<DuckTableEntry> LookupDeltaTable(Catalog &catalog, optional_ptr<ClientContext> context,
+	                                                     const string &local_table_name);
+
+	//! Reads the current net per-PK delta map from __graft.__delta_<T> (or legacy __pgbranch) in the given catalog.
 	static PgOverlayDeltaMap ReadDeltaMap(Catalog &catalog, optional_ptr<ClientContext> context,
 	                                      const string &local_table_name);
 
-	//! Appends a delta log record into __pgbranch.__delta_<T> in the caller's active transaction.
+	//! Appends a delta log record into __graft.__delta_<T> (or legacy __pgbranch) in the caller's active transaction.
 	static void AppendDeltaRecord(ClientContext &context, DuckTableEntry &overlay_table, int64_t seq,
 	                              const string &pk_key, const string &op, const string &base_row_hash,
 	                              const string &row_json, const string &base_row_json = "");

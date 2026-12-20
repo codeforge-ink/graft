@@ -406,7 +406,7 @@ def load_matcher_overrides(grammar_types_file):
     for rule_name, override in load_matcher_rule_overrides(grammar_types_file).items():
         matcher = override.get("matcher")
         matcher_override = MatcherOverride(rule_name, matcher)
-        if matcher_override.is_identifier() or matcher_override.is_terminal():
+        if matcher_override.is_identifier() or matcher_override.is_terminal() or matcher == "branch_name":
             result[rule_name] = matcher_override
     return result
 
@@ -1148,13 +1148,13 @@ class UseGramPreviewEmitter:
 
     def direct_matcher_cpp_type(self, rule_name):
         matcher = self.matcher_overrides[rule_name].matcher
-        if matcher in ("identifier", "reserved_identifier", "dotted_name"):
+        if matcher in ("identifier", "reserved_identifier", "dotted_name", "branch_name"):
             return "Identifier"
         return self.cpp_type(rule_name)
 
     def direct_matcher_value_expr(self, rule_name, parse_expr):
         matcher = self.matcher_overrides[rule_name].matcher
-        if matcher in ("identifier", "reserved_identifier", "dotted_name"):
+        if matcher in ("identifier", "reserved_identifier", "dotted_name", "branch_name"):
             return f"{parse_expr}.Cast<IdentifierParseResult>().identifier"
         return self.matcher_transform_expr(rule_name, parse_expr)
 
@@ -1163,6 +1163,7 @@ class UseGramPreviewEmitter:
             "identifier",
             "reserved_identifier",
             "dotted_name",
+            "branch_name",
         )
 
     def direct_matcher_vector_push_expr(self, rule_name, var_name):
@@ -1623,7 +1624,7 @@ class UseGramPreviewEmitter:
             return f"TransformNumberLiteral(transformer, {parse_expr})"
         if matcher in ("operator", "all_operators"):
             return f"{parse_expr}.Cast<OperatorParseResult>().operator_token"
-        if matcher in ("identifier", "identifier_string", "dotted_name"):
+        if matcher in ("identifier", "identifier_string", "dotted_name", "branch_name"):
             return f"{parse_expr}.Cast<IdentifierParseResult>().identifier.GetIdentifierName()"
         raise RuleNotPlannable(f"unsupported matcher override: {matcher}")
 
@@ -1641,6 +1642,8 @@ def matcher_override_expr(rule_name, override):
         return "make_uniq<NumberLiteralMatcher>()"
     if matcher == "dotted_name":
         return "make_uniq<DottedNameMatcher>()"
+    if matcher == "branch_name":
+        return "make_uniq<BranchNameMatcher>()"
     if matcher == "string_literal":
         return "make_uniq<StringLiteralMatcher>()"
     if matcher == "operator":

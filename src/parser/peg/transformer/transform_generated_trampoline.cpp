@@ -1068,6 +1068,7 @@ static const TransformFrameOps GENERATED_FRAME_OPS[] = {
     {"AttachOptions", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeAttachOptionsTrampoline, &FRAME_PLAN_AttachOptions},
     {"BranchStatement", &PEGTransformerFactory::InitializePlannedChoiceTrampoline, &PEGTransformerFactory::FinalizePassthroughTrampoline, &FRAME_PLAN_ChoiceThrow},
     {"BranchNameRef", &PEGTransformerFactory::InitializePlannedChoiceTrampoline, &PEGTransformerFactory::FinalizeBranchNameRefTrampoline, &FRAME_PLAN_ChoiceEarlyIdentifierKeywordStringOperatorThrow},
+    {"BranchUnquotedName", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeBranchUnquotedNameTrampoline, &FRAME_PLAN_Leaf},
     {"BranchFromClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeBranchFromClauseTrampoline, &FRAME_PLAN_BranchFromClause},
     {"MountSchemaClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeMountSchemaClauseTrampoline, &FRAME_PLAN_BranchFromClause},
     {"MergeBranchStrategyClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeMergeBranchStrategyClauseTrampoline, &FRAME_PLAN_DropBranchStatement},
@@ -2653,6 +2654,11 @@ arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeBranchNameRefTram
 			result = transformer.Transform<string>(choice_result);
 		}
 	}
+	return transformer.MakeResult<string>(result);
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeBranchUnquotedNameTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto result = process.parse_result.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
 	return transformer.MakeResult<string>(result);
 }
 

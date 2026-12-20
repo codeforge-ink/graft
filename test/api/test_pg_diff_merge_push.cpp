@@ -91,17 +91,11 @@ public:
 		if (!running.exchange(false)) {
 			return;
 		}
-		if (listen_fd != -1) {
-#ifdef _WIN32
-			closesocket(static_cast<SOCKET>(listen_fd));
-#else
-			close(static_cast<int>(listen_fd));
-#endif
-			listen_fd = -1;
-		}
+		TcpSocket::ShutdownFd(listen_fd);
 		if (server_thread.joinable()) {
 			server_thread.join();
 		}
+		TcpSocket::CloseFd(listen_fd);
 	}
 
 	idx_t GetQueryCount() const {
@@ -239,6 +233,7 @@ private:
 	}
 
 	void HandleClient(PgSocket client) {
+		client.SetCancelFlag(&running);
 		try {
 			uint8_t len_buf[4];
 			if (!client.TryRecvExact(len_buf, 4)) {
@@ -274,24 +269,12 @@ private:
 	}
 
 	void ServeLoop() {
-		while (running) {
-			sockaddr_in cli_addr {};
-#ifdef _WIN32
-			int cli_len = sizeof(cli_addr);
-			SOCKET cli = accept(static_cast<SOCKET>(listen_fd), reinterpret_cast<sockaddr *>(&cli_addr), &cli_len);
-			if (cli == INVALID_SOCKET) {
+		while (running.load()) {
+			auto sock = TcpSocket::Accept(listen_fd, running, 50);
+			if (!sock.IsValid()) {
 				break;
 			}
-			PgSocket sock(static_cast<intptr_t>(cli));
-#else
-			socklen_t cli_len = sizeof(cli_addr);
-			int cli = accept(static_cast<int>(listen_fd), reinterpret_cast<sockaddr *>(&cli_addr), &cli_len);
-			if (cli < 0) {
-				break;
-			}
-			PgSocket sock(static_cast<intptr_t>(cli));
-#endif
-			HandleClient(std::move(sock));
+			HandleClient(PgSocket(std::move(sock)));
 		}
 	}
 

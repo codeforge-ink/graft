@@ -1123,6 +1123,7 @@ String:
     - BranchAtUnit
     - CommitAtUnit
     - BranchNameRef
+    - BranchUnquotedName
     - BranchFromClause
     - MountSchemaClause
     - MergeBranchStrategyClause
@@ -1912,6 +1913,9 @@ matcher_rule_overrides:
     matcher: number_literal
   DottedName:
     matcher: dotted_name
+  BranchUnquotedName:
+    allow_type_overlap: true
+    matcher: branch_name
   StringLiteral:
     allow_type_overlap: true
     matcher: string_literal

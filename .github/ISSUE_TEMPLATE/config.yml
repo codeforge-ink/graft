@@ -1,9 +1,11 @@
 blank_issues_enabled: false
 contact_links:
   - name: Feature Request
-    # manual template until discussion templates are GA
-    url: https://github.com/duckdb/duckdb/discussions/new?category=ideas&title=Feature%20Request:%20...&labels=feature&body=Why%20do%20you%20want%20this%20feature%3F
-    about: Submit feature requests here
+    url: https://github.com/codeforge-ink/graft/discussions/new?category=ideas&title=Feature%20Request:%20...
+    about: Propose a new feature or adapter in Graft Discussions
   - name: Discussions
-    url: https://github.com/duckdb/duckdb/discussions
-    about: Please ask and answer general questions here.
+    url: https://github.com/codeforge-ink/graft/discussions
+    about: Ask questions and discuss Graft workflows
+  - name: Security Vulnerability
+    url: https://github.com/codeforge-ink/graft/security/advisories/new
+    about: Privately report a security vulnerability in Graft

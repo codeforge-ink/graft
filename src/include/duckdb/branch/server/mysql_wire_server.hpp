@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/server/mysql_wire_server.hpp
 //

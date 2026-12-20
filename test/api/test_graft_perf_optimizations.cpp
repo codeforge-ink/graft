@@ -120,14 +120,7 @@ public:
 		if (!running.exchange(false)) {
 			return;
 		}
-		if (listen_fd != -1) {
-#ifdef _WIN32
-			closesocket(static_cast<SOCKET>(listen_fd));
-#else
-			close(static_cast<int>(listen_fd));
-#endif
-			listen_fd = -1;
-		}
+		TcpSocket::ShutdownFd(listen_fd);
 		if (server_thread.joinable()) {
 			server_thread.join();
 		}
@@ -137,6 +130,7 @@ public:
 			}
 		}
 		client_threads.clear();
+		TcpSocket::CloseFd(listen_fd);
 	}
 
 	void SetDropAfterNextDataQuery(bool v) {
@@ -320,6 +314,7 @@ private:
 	}
 
 	void HandleClient(PgSocket client) {
+		client.SetCancelFlag(&running);
 		try {
 			uint8_t len_buf[4];
 			if (!client.TryRecvExact(len_buf, 4)) {
@@ -379,21 +374,13 @@ private:
 	}
 
 	void ServeLoop() {
-		while (running) {
-#ifdef _WIN32
-			SOCKET c = accept(static_cast<SOCKET>(listen_fd), nullptr, nullptr);
-			if (c == INVALID_SOCKET) {
+		while (running.load()) {
+			auto cli = TcpSocket::Accept(listen_fd, running, 50);
+			if (!cli.IsValid()) {
 				break;
 			}
-			intptr_t fd = static_cast<intptr_t>(c);
-#else
-			int c = accept(static_cast<int>(listen_fd), nullptr, nullptr);
-			if (c < 0) {
-				break;
-			}
-			intptr_t fd = static_cast<intptr_t>(c);
-#endif
-			client_threads.emplace_back([this, fd]() { HandleClient(PgSocket(fd)); });
+			auto sp = make_shared_ptr<TcpSocket>(std::move(cli));
+			client_threads.emplace_back([this, sp]() { HandleClient(PgSocket(std::move(*sp))); });
 		}
 	}
 
@@ -452,7 +439,7 @@ public:
 		if (!running.exchange(false)) {
 			return;
 		}
-		TcpSocket::CloseFd(listen_fd);
+		TcpSocket::ShutdownFd(listen_fd);
 		if (server_thread.joinable()) {
 			server_thread.join();
 		}
@@ -462,6 +449,7 @@ public:
 			}
 		}
 		client_threads.clear();
+		TcpSocket::CloseFd(listen_fd);
 	}
 
 	void SetDropAfterNextDataQuery(bool v) {
@@ -695,6 +683,7 @@ private:
 	}
 
 	void HandleClient(MysqlSocket client) {
+		client.SetCancelFlag(&running);
 		try {
 			vector<uint8_t> scramble = {'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', '1', '2',
 			                            '3', '4', '5', '6', '7', '8', '9', '0', 'X', 'Y'};
@@ -776,7 +765,7 @@ private:
 
 	void ServeLoop() {
 		while (running.load()) {
-			auto cli = TcpSocket::Accept(listen_fd);
+			auto cli = TcpSocket::Accept(listen_fd, running, 50);
 			if (!cli.IsValid()) {
 				break;
 			}

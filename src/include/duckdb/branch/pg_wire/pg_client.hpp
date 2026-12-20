@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / PGBranch
+//                         DuckDB
 //
 // duckdb/branch/pg_wire/pg_client.hpp
 //
@@ -54,6 +54,7 @@ public:
 
 	void Connect();
 	bool IsConnected() const;
+	bool IsTlsActive() const;
 	bool IsSocketHealthy() const;
 	void Close();
 
@@ -68,6 +69,7 @@ public:
 	                             const string &where_sql = "");
 
 private:
+	void NegotiateSsl(const string &mode);
 	void PerformHandshake();
 	void HandleMD5Auth(const uint8_t salt[4]);
 	void HandleScramSha256Auth();

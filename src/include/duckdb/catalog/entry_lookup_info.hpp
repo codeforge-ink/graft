@@ -49,6 +49,13 @@ public:
 	const QueryErrorContext &GetErrorContext() const;
 	const optional_ptr<BoundAtClause> GetAtClause() const;
 
+	bool AllowBranchView() const {
+		return allow_branch_view;
+	}
+	void SetAllowBranchView(bool allow) {
+		allow_branch_view = allow;
+	}
+
 	//! Build a schema lookup from a (possibly nested) schema path ([outermost..innermost]); the innermost component is
 	//! the schema name and the preceding components are its parent schemas
 	static EntryLookupInfo SchemaLookup(const EntryLookupInfo &parent, vector<Identifier> schema_path);
@@ -58,6 +65,7 @@ private:
 	QualifiedName name;
 	optional_ptr<BoundAtClause> at_clause;
 	QueryErrorContext error_context;
+	bool allow_branch_view = false;
 };
 
 //! Return value of Catalog::LookupEntry
@@ -65,6 +73,7 @@ struct CatalogEntryLookup {
 	optional_ptr<SchemaCatalogEntry> schema;
 	optional_ptr<CatalogEntry> entry;
 	ErrorData error;
+	shared_ptr<Catalog> catalog_pin;
 
 	DUCKDB_API bool Found() const {
 		return entry;

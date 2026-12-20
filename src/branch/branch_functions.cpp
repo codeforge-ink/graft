@@ -4,6 +4,8 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -68,10 +70,10 @@ static void CreateBranchFunction(ClientContext &context, TableFunctionInput &dat
 	auto &storage = GetTargetBranchStorage(context);
 	auto ref = storage.GetBranchManager().CreateBranch(context, bind.branch_name, bind.from_ref);
 
-	output.SetValue(0, 0, Value(ref.name));
-	output.SetValue(1, 0, Value::UBIGINT(ref.head_commit_id));
-	output.SetValue(2, 0, Value::TIMESTAMP(ref.created_at));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<string_t>(output.data[0], 1).WriteValue(string_t(ref.name));
+	FlatVector::Writer<uint64_t>(output.data[1], 1).WriteValue(ref.head_commit_id);
+	FlatVector::Writer<timestamp_t>(output.data[2], 1).WriteValue(ref.created_at);
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -102,9 +104,9 @@ static void UseBranchFunction(ClientContext &context, TableFunctionInput &data_p
 	auto &storage = GetTargetBranchStorage(context);
 	auto ref = storage.GetBranchManager().SwitchBranch(context, bind.branch_name);
 
-	output.SetValue(0, 0, Value(ref.name));
-	output.SetValue(1, 0, Value::UBIGINT(ref.head_commit_id));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<string_t>(output.data[0], 1).WriteValue(string_t(ref.name));
+	FlatVector::Writer<uint64_t>(output.data[1], 1).WriteValue(ref.head_commit_id);
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -146,11 +148,11 @@ static void CommitBranchFunction(ClientContext &context, TableFunctionInput &dat
 	auto &bm = storage.GetBranchManager();
 	auto commit = bm.CommitBranch(context, bind.message, bind.author);
 
-	output.SetValue(0, 0, Value::UBIGINT(commit.commit_id));
-	output.SetValue(1, 0, Value(bm.GetActiveBranch()));
-	output.SetValue(2, 0, Value(commit.message));
-	output.SetValue(3, 0, Value::TIMESTAMP(commit.timestamp));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<uint64_t>(output.data[0], 1).WriteValue(commit.commit_id);
+	FlatVector::Writer<string_t>(output.data[1], 1).WriteValue(string_t(bm.GetActiveBranch()));
+	FlatVector::Writer<string_t>(output.data[2], 1).WriteValue(string_t(commit.message));
+	FlatVector::Writer<timestamp_t>(output.data[3], 1).WriteValue(commit.timestamp);
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -175,8 +177,8 @@ static void DropBranchFunction(ClientContext &context, TableFunctionInput &data_
 	auto &storage = GetTargetBranchStorage(context);
 	storage.GetBranchManager().DropBranch(context, bind.branch_name);
 
-	output.SetValue(0, 0, Value(bind.branch_name));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<string_t>(output.data[0], 1).WriteValue(string_t(bind.branch_name));
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -209,9 +211,9 @@ static void ResetBranchFunction(ClientContext &context, TableFunctionInput &data
 	auto &storage = GetTargetBranchStorage(context);
 	auto ref = storage.GetBranchManager().ResetBranch(context, bind.branch_name, bind.commit_id);
 
-	output.SetValue(0, 0, Value(ref.name));
-	output.SetValue(1, 0, Value::UBIGINT(ref.head_commit_id));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<string_t>(output.data[0], 1).WriteValue(string_t(ref.name));
+	FlatVector::Writer<uint64_t>(output.data[1], 1).WriteValue(ref.head_commit_id);
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -252,13 +254,13 @@ static void BranchGCFunction(ClientContext &context, TableFunctionInput &data_p,
 	auto &storage = GetTargetBranchStorage(context);
 	auto stats = storage.GetBranchManager().GarbageCollect(context, bind.prune_unreachable);
 
-	output.SetValue(0, 0, Value::UBIGINT(stats.total_blocks_before));
-	output.SetValue(1, 0, Value::UBIGINT(stats.total_blocks_after));
-	output.SetValue(2, 0, Value::UBIGINT(stats.live_blocks));
-	output.SetValue(3, 0, Value::UBIGINT(stats.reclaimed_blocks));
-	output.SetValue(4, 0, Value::UBIGINT(stats.reachable_commits));
-	output.SetValue(5, 0, Value::UBIGINT(stats.pruned_commits));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<uint64_t>(output.data[0], 1).WriteValue(stats.total_blocks_before);
+	FlatVector::Writer<uint64_t>(output.data[1], 1).WriteValue(stats.total_blocks_after);
+	FlatVector::Writer<uint64_t>(output.data[2], 1).WriteValue(stats.live_blocks);
+	FlatVector::Writer<uint64_t>(output.data[3], 1).WriteValue(stats.reclaimed_blocks);
+	FlatVector::Writer<uint64_t>(output.data[4], 1).WriteValue(stats.reachable_commits);
+	FlatVector::Writer<uint64_t>(output.data[5], 1).WriteValue(stats.pruned_commits);
+	output.CheckCardinality(1);
 }
 
 //===--------------------------------------------------------------------===//
@@ -294,16 +296,24 @@ static unique_ptr<GlobalTableFunctionState> ListBranchesInit(ClientContext &cont
 
 static void ListBranchesFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<ListBranchesState>();
-	idx_t count = 0;
-	while (state.offset < state.branches.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &ref = state.branches[state.offset++];
-		output.SetValue(0, count, Value(ref.name));
-		output.SetValue(1, count, Value::BOOLEAN(ref.name == state.active_branch));
-		output.SetValue(2, count, Value::UBIGINT(ref.head_commit_id));
-		output.SetValue(3, count, Value::TIMESTAMP(ref.created_at));
-		count++;
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.branches.size() - state.offset);
+	if (count == 0) {
+		return;
 	}
-	output.SetChildCardinality(count);
+	{
+		auto name_w = FlatVector::Writer<string_t>(output.data[0], count);
+		auto active_w = FlatVector::Writer<bool>(output.data[1], count);
+		auto head_w = FlatVector::Writer<uint64_t>(output.data[2], count);
+		auto ts_w = FlatVector::Writer<timestamp_t>(output.data[3], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &ref = state.branches[state.offset++];
+			name_w.WriteValue(string_t(ref.name));
+			active_w.WriteValue(ref.name == state.active_branch);
+			head_w.WriteValue(ref.head_commit_id);
+			ts_w.WriteValue(ref.created_at);
+		}
+	}
+	output.CheckCardinality(count);
 }
 
 //===--------------------------------------------------------------------===//
@@ -347,22 +357,29 @@ static unique_ptr<GlobalTableFunctionState> BranchLogInit(ClientContext &context
 
 static void BranchLogFunction(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<BranchLogState>();
-	idx_t count = 0;
-	while (state.offset < state.commits.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &commit = state.commits[state.offset++];
-		vector<Value> parents;
-		parents.reserve(commit.parent_ids.size());
-		for (auto pid : commit.parent_ids) {
-			parents.push_back(Value::UBIGINT(pid));
-		}
-		output.SetValue(0, count, Value::UBIGINT(commit.commit_id));
-		output.SetValue(1, count, Value::LIST(LogicalType::UBIGINT, std::move(parents)));
-		output.SetValue(2, count, Value(commit.author));
-		output.SetValue(3, count, Value(commit.message));
-		output.SetValue(4, count, Value::TIMESTAMP(commit.timestamp));
-		count++;
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.commits.size() - state.offset);
+	if (count == 0) {
+		return;
 	}
-	output.SetChildCardinality(count);
+	{
+		auto id_w = FlatVector::Writer<uint64_t>(output.data[0], count);
+		auto parents_w = FlatVector::Writer<VectorListType<uint64_t>>(output.data[1], count);
+		auto author_w = FlatVector::Writer<string_t>(output.data[2], count);
+		auto msg_w = FlatVector::Writer<string_t>(output.data[3], count);
+		auto ts_w = FlatVector::Writer<timestamp_t>(output.data[4], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &commit = state.commits[state.offset++];
+			id_w.WriteValue(commit.commit_id);
+			idx_t p_idx = 0;
+			for (auto &child_w : parents_w.WriteList(commit.parent_ids.size())) {
+				child_w.WriteValue(commit.parent_ids[p_idx++]);
+			}
+			author_w.WriteValue(string_t(commit.author));
+			msg_w.WriteValue(string_t(commit.message));
+			ts_w.WriteValue(commit.timestamp);
+		}
+	}
+	output.CheckCardinality(count);
 }
 
 static unique_ptr<GlobalTableFunctionState> SingleRowInit(ClientContext &context, TableFunctionInitInput &input) {

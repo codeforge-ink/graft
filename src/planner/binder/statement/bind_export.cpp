@@ -6,6 +6,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
@@ -151,6 +152,9 @@ unique_ptr<LogicalOperator> Binder::UnionOperators(vector<unique_ptr<LogicalOper
 }
 
 BoundStatement Binder::Bind(ExportStatement &stmt) {
+	if (context.client_data && context.client_data->graft_sandbox_mode) {
+		throw PermissionException("EXPORT DATABASE is disabled in Graft sandbox mode");
+	}
 	// COPY TO a file
 	BoundStatement result;
 	result.types = {LogicalType::BOOLEAN};

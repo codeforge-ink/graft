@@ -229,7 +229,11 @@ BoundStatement Binder::BindNode(MergeQueryNode &node) {
 	// bind the target table
 	auto target_binder = Binder::CreateBinder(context, this);
 	auto table_alias = node.target->alias;
-	auto bound_table = target_binder->Bind(*node.target);
+	BoundStatement bound_table;
+	{
+		DmlTargetBindGuard target_guard(*target_binder);
+		bound_table = target_binder->Bind(*node.target);
+	}
 	if (bound_table.plan->type != LogicalOperatorType::LOGICAL_GET) {
 		throw BinderException("Can only merge into base tables!");
 	}

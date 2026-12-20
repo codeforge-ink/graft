@@ -286,7 +286,7 @@ void DatabaseHeader::Write(WriteStream &ser) {
 	} else {
 		ser.Write<idx_t>(static_cast<idx_t>(storage_compatibility));
 	}
-	if (branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+	if (DatabaseHeader::IsBranchMagic(branch_magic)) {
 		ser.Write<uint64_t>(branch_magic);
 		ser.Write<idx_t>(branch_root_meta_block);
 	}
@@ -381,7 +381,7 @@ DatabaseHeader DatabaseHeader::Read(const MainHeader &main_header, ReadStream &s
 
 	// optional CoW branch superblock pointer stored in unused trailing bytes of the 4KB header
 	auto maybe_branch_magic = source.Read<uint64_t>();
-	if (maybe_branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+	if (DatabaseHeader::IsBranchMagic(maybe_branch_magic)) {
 		header.branch_magic = maybe_branch_magic;
 		header.branch_root_meta_block = source.Read<idx_t>();
 	}
@@ -408,10 +408,12 @@ DatabaseHeader DeserializeDatabaseHeader(const MainHeader &main_header, data_ptr
 SingleFileBlockManager::SingleFileBlockManager(AttachedDatabase &db_p, const string &path_p,
                                                const StorageManagerOptions &options)
     : BlockManager(BufferManager::GetBufferManager(db_p), options.block_alloc_size, options.block_header_size),
-      db(db_p), path(path_p), header_buffer(BlockAllocator::Get(db_p), FileBufferType::MANAGED_BUFFER,
-                                            Storage::FILE_HEADER_SIZE - options.block_header_size.GetIndex(),
-                                            options.block_header_size.GetIndex()),
-      iteration_count(0), options(options) {
+      db(db_p), active_header(1), path(path_p),
+      header_buffer(BlockAllocator::Get(db_p), FileBufferType::MANAGED_BUFFER,
+                    Storage::FILE_HEADER_SIZE - options.block_header_size.GetIndex(),
+                    options.block_header_size.GetIndex()),
+      meta_block(idx_t(INVALID_BLOCK)), max_block(0), free_list_id(idx_t(INVALID_BLOCK)), iteration_count(0),
+      options(options) {
 }
 
 SingleFileBlockManager::~SingleFileBlockManager() {
@@ -644,6 +646,8 @@ void SingleFileBlockManager::CreateNewDatabase(QueryContext context) {
 	// we start with h2 as active_header, this way our initial write will be in h1
 	iteration_count = 0;
 	active_header = 1;
+	meta_block = idx_t(INVALID_BLOCK);
+	free_list_id = idx_t(INVALID_BLOCK);
 	max_block = 0;
 }
 
@@ -849,7 +853,7 @@ void SingleFileBlockManager::Initialize(const DatabaseHeader &header, const opti
 	free_list_id = header.free_list;
 	meta_block = header.meta_block;
 	iteration_count = header.iteration;
-	if (header.branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+	if (DatabaseHeader::IsBranchMagic(header.branch_magic)) {
 		branch_root_meta_block = header.branch_root_meta_block;
 		cow_mode = true;
 	} else {
@@ -1397,10 +1401,10 @@ void SingleFileBlockManager::WriteHeader(QueryContext context, DatabaseHeader he
 	header.iteration = ++iteration_count;
 	meta_block = header.meta_block;
 	if (cow_mode) {
-		if (header.branch_magic == DatabaseHeader::BRANCH_MAGIC) {
+		if (DatabaseHeader::IsBranchMagic(header.branch_magic)) {
 			branch_root_meta_block = header.branch_root_meta_block;
 		} else if (branch_root_meta_block != idx_t(INVALID_BLOCK)) {
-			header.branch_magic = DatabaseHeader::BRANCH_MAGIC;
+			header.branch_magic = DatabaseHeader::GRAFT_BRANCH_MAGIC;
 			header.branch_root_meta_block = branch_root_meta_block;
 		}
 	}

@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/iceberg/iceberg_metadata.hpp
 //
@@ -91,15 +91,16 @@ struct IcebergManifestCodec {
 	static vector<IcebergManifestEntry> ReadManifestFile(const string &path, const IcebergManifestListEntry &list_entry,
 	                                                     optional_ptr<ClientContext> context = nullptr);
 
-	//! Writes a v2 manifest Avro file and returns its byte length on disk.
+	//! Writes a v2 manifest Avro file and returns its byte length.
 	static int64_t WriteManifestFile(const string &path, const IcebergTableMetadata &meta, const IcebergSchema &schema,
 	                                 int64_t snapshot_id, IcebergManifestContent content,
-	                                 const vector<IcebergManifestEntry> &entries, const string &codec = "deflate");
+	                                 const vector<IcebergManifestEntry> &entries, const string &codec = "deflate",
+	                                 optional_ptr<ClientContext> context = nullptr);
 
 	//! Writes a v2 manifest list Avro file.
 	static void WriteManifestList(const string &path, const vector<IcebergManifestListEntry> &entries,
 	                              int64_t snapshot_id, int64_t parent_snapshot_id, int64_t sequence_number,
-	                              const string &codec = "deflate");
+	                              const string &codec = "deflate", optional_ptr<ClientContext> context = nullptr);
 };
 
 struct IcebergManifestPruner {

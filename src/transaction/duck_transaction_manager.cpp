@@ -612,6 +612,20 @@ idx_t DuckTransactionManager::GetCatalogVersion(Transaction &transaction_p) {
 	return transaction.catalog_version;
 }
 
+bool DuckTransactionManager::HasActiveTransactions(optional_ptr<ClientContext> exclude_context) {
+	lock_guard<mutex> lock(transaction_lock);
+	for (auto &active_transaction : active_transactions) {
+		if (exclude_context) {
+			auto tx_ctx = active_transaction->context.lock();
+			if (tx_ctx.get() == exclude_context.get()) {
+				continue;
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
 void DuckTransactionManager::PushCatalogEntry(Transaction &transaction_p, duckdb::CatalogEntry &entry,
                                               duckdb::data_ptr_t extra_data, duckdb::idx_t extra_data_size) {
 	auto &transaction = transaction_p.Cast<DuckTransaction>();

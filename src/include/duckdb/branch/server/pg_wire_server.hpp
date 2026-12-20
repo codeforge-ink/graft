@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/server/pg_wire_server.hpp
 //

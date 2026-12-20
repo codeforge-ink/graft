@@ -1,0 +1,164 @@
+# name: test/sql/branch/test_branch_guardrails.test
+# description: Test ValidateBranchName guardrails, unquoted feature/auth-v2 & fix-1 branch names, and .graft persistence across restart
+# group: [branch]
+
+load {TEST_DIR}/branch_guardrails.db
+
+statement ok
+CREATE TABLE accounts (id INT PRIMARY KEY, owner VARCHAR, balance DOUBLE);
+
+statement ok
+INSERT INTO accounts VALUES (1, 'alice', 100.0), (2, 'bob', 200.0);
+
+statement ok
+COMMIT BRANCH 'seed accounts';
+
+# ValidateBranchName rejections: HEAD, head, numeric, whitespace, quotes, semicolon
+statement error
+CREATE BRANCH HEAD;
+----
+<REGEX>:Invalid Input Error:.*reserved.*
+
+statement error
+CREATE BRANCH 'HEAD';
+----
+<REGEX>:Invalid Input Error:.*reserved.*
+
+statement error
+CREATE BRANCH 'head';
+----
+<REGEX>:Invalid Input Error:.*reserved.*
+
+statement error
+CREATE BRANCH '999';
+----
+<REGEX>:Invalid Input Error:.*purely numeric.*
+
+statement error
+CREATE BRANCH 'bad name';
+----
+<REGEX>:Invalid Input Error:.*whitespace.*
+
+statement error
+CREATE BRANCH 'a''b';
+----
+<REGEX>:Invalid Input Error:.*quotes or semicolons.*
+
+statement error
+CREATE BRANCH 'a"b';
+----
+<REGEX>:Invalid Input Error:.*quotes or semicolons.*
+
+statement error
+CREATE BRANCH 'a;b';
+----
+<REGEX>:Invalid Input Error:.*quotes or semicolons.*
+
+# Unquoted branch names with '/' and '-' across CREATE, USE, AT, DIFF, MERGE, DROP
+statement ok
+CREATE BRANCH feature/auth-v2;
+
+statement ok
+CREATE BRANCH fix-1 FROM main;
+
+query TT
+USE BRANCH feature/auth-v2;
+----
+feature/auth-v2	2
+
+statement ok
+UPDATE accounts SET balance = 150.0 WHERE id = 1;
+
+statement ok
+COMMIT BRANCH 'auth v2 update';
+
+query TT
+USE BRANCH fix-1;
+----
+fix-1	2
+
+statement ok
+INSERT INTO accounts VALUES (3, 'carol', 300.0);
+
+statement ok
+COMMIT BRANCH 'fix-1 insert';
+
+# Time-travel AT (BRANCH => ...) for slash/hyphen branch names
+query IR
+SELECT id, balance FROM accounts AT (BRANCH => 'feature/auth-v2') WHERE id = 1;
+----
+1	150.0
+
+query IR
+SELECT id, balance FROM accounts AT (BRANCH => 'fix-1') WHERE id = 3;
+----
+3	300.0
+
+# DIFF and EXPORT PATCH with unquoted branch names
+query TT
+SELECT diff_type, pk_key FROM DIFF('main', 'feature/auth-v2', 'accounts');
+----
+MODIFIED	["1"]
+
+query I
+SELECT count(*) >= 1 FROM export_patch('main', 'feature/auth-v2', 'accounts') WHERE stmt_type = 'UPDATE';
+----
+true
+
+statement ok
+EXPORT PATCH FROM main TO feature/auth-v2 TABLE accounts;
+
+# MERGE BRANCH with unquoted branch name
+statement ok
+USE BRANCH main;
+
+query TTIIITT
+MERGE BRANCH feature/auth-v2;
+----
+feature/auth-v2	main	2	8	1	0	MERGED
+
+query IR
+SELECT id, balance FROM accounts WHERE id = 1;
+----
+1	150.0
+
+# Restart persistence: branches, active branch, commit log, and data survive restart
+query TT
+USE BRANCH fix-1;
+----
+fix-1	6
+
+restart
+
+query TT
+SELECT branch_name, is_active FROM branches() ORDER BY branch_name;
+----
+feature/auth-v2	false
+fix-1	true
+main	false
+
+query IR
+SELECT id, balance FROM accounts ORDER BY id;
+----
+1	100.0
+2	200.0
+3	300.0
+
+# Switch back to main and DROP BRANCH using unquoted slash/hyphen names
+statement ok
+USE BRANCH main;
+
+query T
+DROP BRANCH feature/auth-v2;
+----
+feature/auth-v2
+
+query T
+DROP BRANCH fix-1;
+----
+fix-1
+
+query T
+SELECT branch_name FROM branches();
+----
+main

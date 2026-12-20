@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/upstream/upstream_pool.hpp
 //

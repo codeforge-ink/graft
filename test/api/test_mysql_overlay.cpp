@@ -177,10 +177,11 @@ public:
 		if (!running.exchange(false)) {
 			return;
 		}
-		TcpSocket::CloseFd(listen_fd);
+		TcpSocket::ShutdownFd(listen_fd);
 		if (server_thread.joinable()) {
 			server_thread.join();
 		}
+		TcpSocket::CloseFd(listen_fd);
 	}
 
 	idx_t GetWriteQueryCount() const {
@@ -757,6 +758,7 @@ private:
 	}
 
 	void HandleClient(MysqlSocket client) {
+		client.SetCancelFlag(&running);
 		try {
 			if (!AuthenticateClient(client)) {
 				return;
@@ -787,7 +789,7 @@ private:
 
 	void ServeLoop() {
 		while (running.load()) {
-			auto sock = TcpSocket::Accept(listen_fd);
+			auto sock = TcpSocket::Accept(listen_fd, running, 50);
 			if (!sock.IsValid()) {
 				break;
 			}

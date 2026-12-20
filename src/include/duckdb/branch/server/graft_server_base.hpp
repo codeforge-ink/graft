@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/server/graft_server_base.hpp
 //
@@ -29,6 +29,10 @@ struct GraftServerConfig {
 	uint16_t listen_port = 5433;
 	string default_branch = "main";
 	bool verbose = false;
+	string auth_token;
+	bool sandbox = false;
+	idx_t max_connections = 64;
+	idx_t max_message_bytes = 64ULL * 1024ULL * 1024ULL;
 };
 
 //! Shared TCP accept loop, active client tracking, worker thread reaping, and graceful shutdown
@@ -73,6 +77,7 @@ protected:
 
 	private:
 		optional_ptr<GraftWireServerBase> server;
+		optional_ptr<TcpSocket> sock;
 		uint32_t session_id = 0;
 		bool active = false;
 	};

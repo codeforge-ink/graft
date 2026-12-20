@@ -26,9 +26,9 @@ import uuid
 
 import psycopg
 
-PG_URI = "postgres://postgres:graft@127.0.0.1:5432/demo?schema=crm"
-MYSQL_URI = "mysql://root:graft@127.0.0.1:3307/inventory"
-ICEBERG_DEMO_URI = "iceberg://c:/code/duckdb/demo_iceberg"
+DEFAULT_PG_URI = os.environ.get("GRAFT_PG_URI", "postgres://postgres:graft@127.0.0.1:5432/demo?schema=crm")
+DEFAULT_MYSQL_URI = os.environ.get("GRAFT_MYSQL_URI", "mysql://root:graft@127.0.0.1:3307/inventory")
+DEFAULT_ICEBERG_URI = os.environ.get("GRAFT_ICEBERG_URI", "")
 
 # Recorded M0 pre-optimization median latencies (ms) for speedup comparison.
 M0_BASELINE_MS = {
@@ -57,14 +57,20 @@ M0_BASELINE_MS = {
 
 
 def find_graft_bin() -> str:
+    env_bin = os.environ.get("GRAFT_BIN", "")
+    if env_bin and os.path.exists(env_bin):
+        return os.path.abspath(env_bin)
+    exe = "graft.exe" if os.name == "nt" else "graft"
     for rel in (
-        os.path.join("build", "reldebug", "graft.exe"),
-        os.path.join("build", "reldebug", "graft"),
-        os.path.join("build", "debug", "graft.exe"),
-        os.path.join("build", "debug", "graft"),
+        os.path.join("build", "reldebug", exe),
+        os.path.join("build", "debug", exe),
+        os.path.join("build", "release", exe),
     ):
         if os.path.exists(rel):
             return os.path.abspath(rel)
+    found = shutil.which(exe) or shutil.which("graft")
+    if found:
+        return found
     raise FileNotFoundError("graft binary not found; build target 'graft' first")
 
 
@@ -87,7 +93,9 @@ def run_cli(graft_bin: str, store_path: str, sql: str, mount_uri: str = None, ti
     cmd += ["-c", sql]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     if res.returncode != 0:
-        raise RuntimeError(f"CLI failed (rc={res.returncode}):\nSQL: {sql}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        raise RuntimeError(
+            f"CLI failed (rc={res.returncode}):\nSQL: {sql}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
     return res.stdout
 
 
@@ -100,14 +108,18 @@ def start_serve(graft_bin: str, store_path: str, port: int) -> subprocess.Popen:
     )
     deadline = time.time() + 20.0
     while time.time() < deadline:
+        if proc.poll() is not None:
+            out, err = proc.communicate()
+            raise RuntimeError(f"graft serve exited early ({proc.returncode}):\n{out}\n{err}")
         try:
-            with psycopg.connect(f"postgres://postgres@127.0.0.1:{port}/demo", autocommit=True) as conn:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                pass
+            with psycopg.connect(
+                f"postgres://postgres@127.0.0.1:{port}/demo", connect_timeout=2, autocommit=True
+            ) as conn:
                 conn.execute("SELECT 1").fetchall()
                 return proc
         except Exception:
-            if proc.poll() is not None:
-                out, err = proc.communicate()
-                raise RuntimeError(f"graft serve exited early ({proc.returncode}):\n{out}\n{err}")
             time.sleep(0.1)
     proc.kill()
     raise RuntimeError("Timed out waiting for graft serve")
@@ -227,7 +239,13 @@ def create_1m_iceberg_table(graft_bin: str, tmp_dir: str, table_dir: str) -> Non
             USE BRANCH seed;
             INSERT INTO iceberg_1m
             SELECT i::INTEGER,
-                   CASE (i % 5) WHEN 0 THEN 'hardware' WHEN 1 THEN 'audio' WHEN 2 THEN 'display' WHEN 3 THEN 'office' ELSE 'accessories' END,
+                   CASE (i % 5)
+                       WHEN 0 THEN 'hardware'
+                       WHEN 1 THEN 'audio'
+                       WHEN 2 THEN 'display'
+                       WHEN 3 THEN 'office'
+                       ELSE 'accessories'
+                   END,
                    ((i % 500) + 10.5)::DOUBLE,
                    CASE (i % 4) WHEN 0 THEN 'us-east' WHEN 1 THEN 'eu-west' WHEN 2 THEN 'ap-east' ELSE 'us-west' END
             FROM range(1, 1000001) t(i);
@@ -241,7 +259,29 @@ def create_1m_iceberg_table(graft_bin: str, tmp_dir: str, table_dir: str) -> Non
         remove_store(seed_store)
 
 
-def run_federated_benchmarks(graft_bin: str, tmp_dir: str):
+def prepare_temp_federated_iceberg(graft_bin: str, tmp_dir: str) -> str:
+    seed_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "seed_demo.py")
+    warehouse_dir = os.path.join(tmp_dir, "demo_iceberg")
+    subprocess.run(
+        [
+            "python",
+            seed_script,
+            "--iceberg-only",
+            "--iceberg-dir",
+            warehouse_dir,
+            "--graft-bin",
+            graft_bin,
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return "iceberg://" + os.path.abspath(warehouse_dir).replace("\\", "/")
+
+
+def run_federated_benchmarks(graft_bin: str, tmp_dir: str, pg_uri: str, mysql_uri: str, iceberg_uri: str):
+    if not iceberg_uri:
+        iceberg_uri = prepare_temp_federated_iceberg(graft_bin, tmp_dir)
     store = os.path.join(tmp_dir, "bench_federated.graft")
     remove_store(store)
     try:
@@ -249,9 +289,9 @@ def run_federated_benchmarks(graft_bin: str, tmp_dir: str):
             graft_bin,
             store,
             f"""
-            MOUNT '{PG_URI}';
-            MOUNT '{MYSQL_URI}';
-            MOUNT '{ICEBERG_DEMO_URI}' SCHEMA 'retail';
+            MOUNT '{pg_uri}';
+            MOUNT '{mysql_uri}';
+            MOUNT '{iceberg_uri}' SCHEMA 'retail';
             CREATE BRANCH exp;
             USE BRANCH exp;
             UPDATE customers SET credit_limit = credit_limit * 1.2 WHERE customer_id <= 3;
@@ -285,7 +325,11 @@ def run_federated_benchmarks(graft_bin: str, tmp_dir: str):
                 ORDER BY o_m.order_id
                 """
                 res_8table = bench_query(
-                    conn, q8, warmup=3, runs=20, check_fn=lambda r: _assert(len(r) == 6, f"Expected 6 rows, got {len(r)}")
+                    conn,
+                    q8,
+                    warmup=3,
+                    runs=20,
+                    check_fn=lambda r: _assert(len(r) == 6, f"Expected 6 rows, got {len(r)}"),
                 )
 
                 res_cust = bench_query(
@@ -538,7 +582,10 @@ def run_1m_mor_benchmarks(graft_bin: str, tmp_dir: str):
 
 def print_table(title: str, rows):
     print(f"\n=== {title} ===")
-    print(f"{'Benchmark':44s} | {'M0 Base':>9s} | {'Min':>8s} | {'Median':>8s} | {'Mean':>8s} | {'P95':>8s} | {'Speedup':>8s}")
+    print(
+        f"{'Benchmark':44s} | {'M0 Base':>9s} | {'Min':>8s} | {'Median':>8s} | "
+        f"{'Mean':>8s} | {'P95':>8s} | {'Speedup':>8s}"
+    )
     print("-" * 107)
     for label, key, stats in rows:
         base = M0_BASELINE_MS.get(key)
@@ -554,22 +601,49 @@ def print_table(title: str, rows):
 def main() -> int:
     parser = argparse.ArgumentParser(description="Graft P0+P1 reproducible benchmark suite")
     parser.add_argument("--json-out", help="Optional path to write raw JSON benchmark results")
+    parser.add_argument("--pg-uri", default=DEFAULT_PG_URI, help="PostgreSQL URI (default: GRAFT_PG_URI or local demo)")
+    parser.add_argument(
+        "--mysql-uri",
+        default=DEFAULT_MYSQL_URI,
+        help="MySQL URI (default: GRAFT_MYSQL_URI or local demo)",
+    )
+    parser.add_argument(
+        "--iceberg-uri",
+        default=DEFAULT_ICEBERG_URI,
+        help="Optional Iceberg warehouse URI; if omitted, an isolated temp Iceberg warehouse is seeded automatically",
+    )
     args = parser.parse_args()
 
     graft_bin = find_graft_bin()
     tmp_dir = tempfile.mkdtemp(prefix="graft_perf_bench_")
     try:
-        fed = run_federated_benchmarks(graft_bin, tmp_dir)
+        fed = run_federated_benchmarks(graft_bin, tmp_dir, args.pg_uri, args.mysql_uri, args.iceberg_uri)
         mor = run_1m_mor_benchmarks(graft_bin, tmp_dir)
 
         print_table(
             "Federated 3-Engine Cross-Branch Benchmarks (main vs exp)",
             [
                 ("8-table cross-branch 3-engine JOIN", "8table_3engine_join", fed["8table_3engine_join"]),
-                ("Single-table cross-branch: customers (PG)", "single_table_customers_pg", fed["single_table_customers_pg"]),
-                ("Single-table cross-branch: orders (Iceberg)", "single_table_orders_iceberg", fed["single_table_orders_iceberg"]),
-                ("Single-table cross-branch: products (Iceberg)", "single_table_products_iceberg", fed["single_table_products_iceberg"]),
-                ("Single-table cross-branch: warehouses (MySQL)", "single_table_warehouses_mysql", fed["single_table_warehouses_mysql"]),
+                (
+                    "Single-table cross-branch: customers (PG)",
+                    "single_table_customers_pg",
+                    fed["single_table_customers_pg"],
+                ),
+                (
+                    "Single-table cross-branch: orders (Iceberg)",
+                    "single_table_orders_iceberg",
+                    fed["single_table_orders_iceberg"],
+                ),
+                (
+                    "Single-table cross-branch: products (Iceberg)",
+                    "single_table_products_iceberg",
+                    fed["single_table_products_iceberg"],
+                ),
+                (
+                    "Single-table cross-branch: warehouses (MySQL)",
+                    "single_table_warehouses_mysql",
+                    fed["single_table_warehouses_mysql"],
+                ),
                 ("Warm pooled scan: PG customers", None, fed["warm_scan_pg_customers"]),
                 ("Warm pooled scan: MySQL warehouses", None, fed["warm_scan_mysql_warehouses"]),
             ],
@@ -580,7 +654,11 @@ def main() -> int:
             [
                 ("1M Empty-delta COUNT(*) [warm]", "empty_delta_count_star", mor["empty_delta_count_star"]),
                 ("1M Empty-delta GROUP BY agg", "empty_delta_full_agg", mor["empty_delta_full_agg"]),
-                ("1M Empty-delta point lookup (id=500000)", "empty_delta_point_lookup", mor["empty_delta_point_lookup"]),
+                (
+                    "1M Empty-delta point lookup (id=500000)",
+                    "empty_delta_point_lookup",
+                    mor["empty_delta_point_lookup"],
+                ),
                 ("1M Empty-delta range filter (1k rows)", "empty_delta_range_1k", mor["empty_delta_range_1k"]),
                 ("1M Non-empty MoR COUNT(*)", "mor_delta_count_star", mor["mor_delta_count_star"]),
                 ("1M Non-empty MoR GROUP BY agg", "mor_delta_full_agg", mor["mor_delta_full_agg"]),
@@ -588,17 +666,24 @@ def main() -> int:
                 ("1M Non-empty MoR point lookup (base)", "mor_delta_point_base", mor["mor_delta_point_base"]),
                 ("1M Non-empty MoR range filter (1k rows)", "mor_delta_range_1k", mor["mor_delta_range_1k"]),
                 ("1M DIFF('main','exp_delta') (2000 rows)", "mor_delta_diff_2000", mor["mor_delta_diff_2000"]),
-                ("1M Cross-branch JOIN (main vs exp_delta)", "mor_cross_branch_1m_join", mor["mor_cross_branch_1m_join"]),
+                (
+                    "1M Cross-branch JOIN (main vs exp_delta)",
+                    "mor_cross_branch_1m_join",
+                    mor["mor_cross_branch_1m_join"],
+                ),
             ],
         )
         print(f"\n1M Empty-delta COUNT(*) cold run: {mor['empty_delta_count_star'].get('cold_ms', 0):.2f}ms")
+        upd_spd = M0_BASELINE_MS["dml_update_1000"] / mor["dml_update_1000_ms"]
+        del_spd = M0_BASELINE_MS["dml_delete_500"] / mor["dml_delete_500_ms"]
+        tot_spd = M0_BASELINE_MS["dml_total"] / mor["dml_total_ms"]
         print(
             "1M DML+Commit breakdown (ms): "
-            f"UPDATE(1k)={mor['dml_update_1000_ms']:.2f} ({M0_BASELINE_MS['dml_update_1000']/mor['dml_update_1000_ms']:.1f}x) | "
-            f"DELETE(500)={mor['dml_delete_500_ms']:.2f} ({M0_BASELINE_MS['dml_delete_500']/mor['dml_delete_500_ms']:.1f}x) | "
+            f"UPDATE(1k)={mor['dml_update_1000_ms']:.2f} ({upd_spd:.1f}x) | "
+            f"DELETE(500)={mor['dml_delete_500_ms']:.2f} ({del_spd:.1f}x) | "
             f"INSERT(500)={mor['dml_insert_500_ms']:.2f} | "
             f"COMMIT={mor['dml_commit_ms']:.2f} | "
-            f"TOTAL={mor['dml_total_ms']:.2f} ({M0_BASELINE_MS['dml_total']/mor['dml_total_ms']:.1f}x)"
+            f"TOTAL={mor['dml_total_ms']:.2f} ({tot_spd:.1f}x)"
         )
 
         if args.json_out:

@@ -1,6 +1,7 @@
 #include "duckdb/branch/branch_diff_merge.hpp"
 
 #include "duckdb/branch/branch_manager.hpp"
+#include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
@@ -18,13 +19,17 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/constraints/unique_constraint.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -40,10 +45,6 @@
 namespace duckdb {
 
 namespace {
-
-// Stores conflicts produced by the most recent MERGE BRANCH invocation for merge_conflicts().
-mutex g_merge_conflict_lock;
-vector<BranchMergeConflict> g_last_merge_conflicts;
 
 static SingleFileStorageManager &GetBranchStorage(ClientContext &context) {
 	auto &db_manager = DatabaseManager::Get(context);
@@ -72,7 +73,10 @@ static ResolvedRefCatalog ResolveCatalogForRef(ClientContext &context, SingleFil
 	}
 	ResolvedRefCatalog res;
 	auto active = bm.GetActiveBranch();
-	if (ref_name == active || StringUtil::CIEquals(ref_name, "HEAD")) {
+	string effective_head = (context.client_data && !context.client_data->session_branch.empty())
+	                            ? context.client_data->session_branch
+	                            : active;
+	if (ref_name == active || (StringUtil::CIEquals(ref_name, "HEAD") && effective_head == active)) {
 		res.catalog = &storage.GetAttached().GetCatalog().Cast<DuckCatalog>();
 		res.scan_context = &context;
 		res.commit_id = bm.GetActiveHeadCommitId();
@@ -80,7 +84,7 @@ static ResolvedRefCatalog ResolveCatalogForRef(ClientContext &context, SingleFil
 		return res;
 	}
 	branch_commit_id_t cid = INVALID_BRANCH_COMMIT_ID;
-	if (!bm.TryResolveRef(ref_name, cid)) {
+	if (!bm.TryResolveRef(context, ref_name, cid)) {
 		throw InvalidInputException("Branch or commit ref \"%s\" does not exist", ref_name);
 	}
 	res.snapshot_owner = bm.GetSnapshotCatalog(cid);
@@ -89,6 +93,28 @@ static ResolvedRefCatalog ResolveCatalogForRef(ClientContext &context, SingleFil
 	res.commit_id = cid;
 	res.is_active_live = false;
 	return res;
+}
+
+static void ValidateNoUnsupportedSchemas(DuckCatalog &catalog, optional_ptr<ClientContext> context,
+                                         const string &op_name) {
+	auto check_schema = [&](SchemaCatalogEntry &schema) {
+		if (schema.internal) {
+			return;
+		}
+		const auto &sname = schema.name.GetIdentifierName();
+		if (StringUtil::CIEquals(sname, "main") || StringUtil::CIEquals(sname, "__graft") ||
+		    StringUtil::CIEquals(sname, "__pgbranch")) {
+			return;
+		}
+		throw NotImplementedException(
+		    "%s across non-default schema \"%s\" is not yet supported; only schema \"main\" is supported", op_name,
+		    sname);
+	};
+	if (context) {
+		catalog.ScanSchemas(*context, check_schema);
+	} else {
+		catalog.ScanSchemas(check_schema);
+	}
 }
 
 static unordered_map<string, optional_ptr<DuckTableEntry>> ListMainTables(DuckCatalog &catalog,
@@ -130,6 +156,162 @@ static vector<string> ExtractNativePkColumns(const DuckTableEntry &table) {
 		}
 	}
 	return pk_cols;
+}
+
+static vector<string> ExtractTablePkColumns(const DuckTableEntry &table) {
+	auto pk_cols = ExtractNativePkColumns(table);
+	if (!pk_cols.empty()) {
+		return pk_cols;
+	}
+	if (PgOverlayHelpers::IsPgOverlayTable(table)) {
+		return PgOverlayHelpers::ParseConfig(table).pk_columns;
+	}
+	return {};
+}
+
+static bool SupportsNativeMergeType(const LogicalType &type) {
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::VARCHAR:
+	case LogicalTypeId::BLOB:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::UUID:
+	case LogicalTypeId::INTERVAL:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static Value EvaluateAddedColumnDefault(const ColumnDefinition &col, const string &op_name) {
+	if (!col.HasDefaultValue()) {
+		return Value(col.Type());
+	}
+	auto &def_expr = col.DefaultValue();
+	if (def_expr.GetExpressionClass() != ExpressionClass::CONSTANT) {
+		throw NotImplementedException("%s does not support added column \"%s\" with non-constant default expression",
+		                              op_name, col.Name().GetIdentifierName());
+	}
+	auto val = def_expr.Cast<ConstantExpression>().GetLiteral().ToValue();
+	return val.IsNull() ? Value(col.Type()) : val.DefaultCastAs(col.Type());
+}
+
+struct NativeTableRow {
+	string pk_key;
+	unordered_map<string, Value> col_values;
+	string row_json;
+};
+
+struct NativeTableSnapshot {
+	vector<string> pk_cols;
+	vector<string> col_names;
+	unordered_map<string, LogicalType> col_types;
+	unordered_map<string, NativeTableRow> rows;
+	vector<string> row_order;
+};
+
+static NativeTableSnapshot ScanNativeTableAsRowMap(DuckCatalog &catalog, optional_ptr<ClientContext> context,
+                                                   DuckTableEntry &table, const string &op_name) {
+	NativeTableSnapshot snap;
+	const auto &tname = table.name.GetIdentifierName();
+	snap.pk_cols = ExtractTablePkColumns(table);
+	if (snap.pk_cols.empty()) {
+		throw NotImplementedException("%s requires a PRIMARY KEY on table \"%s\"", op_name, tname);
+	}
+
+	auto &columns = table.GetColumns();
+	auto &dt = table.GetStorage();
+	idx_t ncols = columns.PhysicalColumnCount();
+	vector<StorageIndex> col_ids;
+	col_ids.reserve(ncols);
+	snap.col_names.reserve(ncols);
+	for (idx_t c = 0; c < ncols; c++) {
+		auto &col = columns.GetColumn(PhysicalIndex(c));
+		const auto &cname = col.Name().GetIdentifierName();
+		if (!SupportsNativeMergeType(col.Type())) {
+			throw NotImplementedException("%s does not support column \"%s\" of type %s in table \"%s\"", op_name,
+			                              cname, col.Type().ToString(), tname);
+		}
+		snap.col_types.emplace(cname, col.Type());
+		snap.col_names.push_back(cname);
+		col_ids.emplace_back(c);
+	}
+	if (ncols == 0) {
+		return snap;
+	}
+
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), table.GetTypes());
+
+	auto scan_into = [&](ClientContext &scan_ctx, DuckTransaction &tx) {
+		TableScanState scan_state;
+		dt.InitializeScan(scan_ctx, tx, scan_state, col_ids);
+		while (true) {
+			chunk.Reset();
+			dt.Scan(tx, chunk, scan_state);
+			if (chunk.size() == 0) {
+				break;
+			}
+			for (idx_t r = 0; r < chunk.size(); r++) {
+				NativeTableRow row;
+				for (idx_t c = 0; c < ncols; c++) {
+					row.col_values.emplace(snap.col_names[c], chunk.GetValue(c, r));
+				}
+				row.pk_key = PgOverlayHelpers::ComputePkKey(snap.pk_cols, row.col_values);
+				row.row_json = PgOverlayHelpers::SerializeRowJson(snap.col_names, row.col_values);
+				if (snap.rows.find(row.pk_key) == snap.rows.end()) {
+					snap.row_order.push_back(row.pk_key);
+				}
+				snap.rows[row.pk_key] = std::move(row);
+			}
+		}
+	};
+
+	if (context) {
+		auto &tx = DuckTransaction::Get(*context, catalog.GetAttached());
+		scan_into(*context, tx);
+	} else {
+		Connection conn(Connection::CreateInternal(catalog.GetDatabase()));
+		conn.context->transaction.BeginTransaction();
+		conn.context->transaction.SetReadOnly();
+		auto &tx = DuckTransaction::Get(*conn.context, catalog.GetAttached());
+		scan_into(*conn.context, tx);
+		conn.context->transaction.Rollback(nullptr);
+	}
+	return snap;
+}
+
+static string BuildNativePkParamWhere(const vector<string> &pk_cols, const unordered_map<string, Value> &row_vals,
+                                      vector<Value> &params) {
+	vector<string> parts;
+	parts.reserve(pk_cols.size());
+	for (auto &pk : pk_cols) {
+		auto it = row_vals.find(pk);
+		if (it == row_vals.end() || it->second.IsNull()) {
+			parts.push_back(SQLQuotedIdentifier::ToString(pk) + " IS NULL");
+		} else {
+			params.push_back(it->second);
+			parts.push_back(StringUtil::Format("%s = $%llu", SQLQuotedIdentifier::ToString(pk),
+			                                   static_cast<unsigned long long>(params.size())));
+		}
+	}
+	return StringUtil::Join(parts, " AND ");
 }
 
 static unordered_map<string, string> ScanNativeTableAsJsonMap(DuckCatalog &catalog, optional_ptr<ClientContext> context,
@@ -495,7 +677,7 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 	}
 
 	branch_commit_id_t theirs_commit_id = INVALID_BRANCH_COMMIT_ID;
-	if (!bm.TryResolveRef(source_branch, theirs_commit_id)) {
+	if (!bm.TryResolveRef(context, source_branch, theirs_commit_id)) {
 		throw InvalidInputException("Source branch \"%s\" does not exist", source_branch);
 	}
 
@@ -515,16 +697,17 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 	if (lca_commit_id == theirs_commit_id) {
 		result.merge_commit_id = ours_commit_id;
 		result.status = "UP_TO_DATE";
-		{
-			lock_guard<mutex> guard(g_merge_conflict_lock);
-			g_last_merge_conflicts.clear();
-		}
+		GraftContextDiagnosticsState::Get(context).last_merge_conflicts.clear();
 		return result;
 	}
 
 	auto base_cat = bm.GetSnapshotCatalog(lca_commit_id);
 	auto theirs_cat = bm.GetSnapshotCatalog(theirs_commit_id);
 	auto ours_cat = bm.GetSnapshotCatalog(ours_commit_id);
+
+	ValidateNoUnsupportedSchemas(*base_cat, nullptr, "MERGE BRANCH");
+	ValidateNoUnsupportedSchemas(*ours_cat, nullptr, "MERGE BRANCH");
+	ValidateNoUnsupportedSchemas(*theirs_cat, nullptr, "MERGE BRANCH");
 
 	auto base_tables = ListMainTables(*base_cat, nullptr);
 	auto ours_tables = ListMainTables(*ours_cat, nullptr);
@@ -538,27 +721,211 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 		string row_json;
 		string base_json;
 	};
+	struct PlannedNativeWrite {
+		string table_name;
+		string sql;
+		vector<Value> params;
+	};
 	vector<string> planned_ddl;
 	vector<PlannedDeltaWrite> planned_writes;
+	vector<PlannedNativeWrite> planned_native_writes;
 	vector<BranchMergeConflict> conflicts;
 
+	std::set<string> all_table_names;
+	for (auto &kv : base_tables) {
+		all_table_names.insert(kv.first);
+	}
+	for (auto &kv : ours_tables) {
+		all_table_names.insert(kv.first);
+	}
 	for (auto &kv : theirs_tables) {
-		const auto &tname = kv.first;
-		auto &theirs_tbl = *kv.second;
-		if (!PgOverlayHelpers::IsLivePgOverlay(theirs_tbl)) {
-			continue;
-		}
-		auto oit = ours_tables.find(tname);
-		if (oit == ours_tables.end() || !PgOverlayHelpers::IsLivePgOverlay(*oit->second)) {
-			continue;
-		}
-		auto &ours_tbl = *oit->second;
+		all_table_names.insert(kv.first);
+	}
 
-		// 1. Schema evolution: carry forward columns added in theirs that do not exist in ours.
+	for (auto &tname : all_table_names) {
+		auto bit = base_tables.find(tname);
+		auto oit = ours_tables.find(tname);
+		auto tit = theirs_tables.find(tname);
+		optional_ptr<DuckTableEntry> base_tbl = bit != base_tables.end() ? bit->second : nullptr;
+		optional_ptr<DuckTableEntry> ours_tbl_ptr = oit != ours_tables.end() ? oit->second : nullptr;
+		optional_ptr<DuckTableEntry> theirs_tbl_ptr = tit != theirs_tables.end() ? tit->second : nullptr;
+
+		if (!ours_tbl_ptr && theirs_tbl_ptr) {
+			throw NotImplementedException(
+			    "MERGE BRANCH does not yet support tables added or dropped across branches (table \"%s\")", tname);
+		}
+		if (base_tbl && ours_tbl_ptr && !theirs_tbl_ptr) {
+			throw NotImplementedException("MERGE BRANCH does not yet support dropping table \"%s\" across branches",
+			                              tname);
+		}
+		if (!ours_tbl_ptr || !theirs_tbl_ptr) {
+			continue;
+		}
+
+		auto &ours_tbl = *ours_tbl_ptr;
+		auto &theirs_tbl = *theirs_tbl_ptr;
+		bool ours_live = PgOverlayHelpers::IsLivePgOverlay(ours_tbl);
+		bool theirs_live = PgOverlayHelpers::IsLivePgOverlay(theirs_tbl);
+		bool base_live = base_tbl && PgOverlayHelpers::IsLivePgOverlay(*base_tbl);
+		if (ours_live != theirs_live || (base_tbl && base_live != ours_live)) {
+			throw NotImplementedException(
+			    "MERGE BRANCH cannot merge across overlay/frozen/native state changes for table \"%s\"", tname);
+		}
+
+		if (ours_live) {
+			// 1. Schema evolution: carry forward columns added in theirs that do not exist in ours.
+			auto &ours_cols = ours_tbl.GetColumns();
+			for (auto &tcol : theirs_tbl.GetColumns().Physical()) {
+				const auto &cname = tcol.Name().GetIdentifierName();
+				if (!ours_cols.ColumnExists(Identifier(cname))) {
+					string ddl = StringUtil::Format(
+					    "ALTER TABLE \"main\".%s ADD COLUMN %s %s%s;", SQLQuotedIdentifier::ToString(tname),
+					    SQLQuotedIdentifier::ToString(cname), tcol.Type().ToString(), FormatLocalDuckDefaultSql(tcol));
+					planned_ddl.push_back(std::move(ddl));
+				}
+			}
+
+			// 2. Three-way PK delta merge (Base = LCA, Ours = target, Theirs = source).
+			PgOverlayDeltaMap base_delta =
+			    base_tbl ? PgOverlayHelpers::ReadDeltaMap(*base_cat, nullptr, tname) : PgOverlayDeltaMap();
+			PgOverlayDeltaMap ours_delta = PgOverlayHelpers::ReadDeltaMap(*ours_cat, nullptr, tname);
+			PgOverlayDeltaMap theirs_delta = PgOverlayHelpers::ReadDeltaMap(*theirs_cat, nullptr, tname);
+
+			std::set<string> all_keys;
+			for (auto &e : base_delta.entries) {
+				all_keys.insert(e.first);
+			}
+			for (auto &e : ours_delta.entries) {
+				all_keys.insert(e.first);
+			}
+			for (auto &e : theirs_delta.entries) {
+				all_keys.insert(e.first);
+			}
+
+			auto queue_take_theirs = [&](const string &pk, const EffectiveDeltaState &ts) {
+				PlannedDeltaWrite w;
+				w.table_name = tname;
+				w.pk_key = pk;
+				w.base_hash = ts.orig_base_hash;
+				w.base_json = ts.orig_base_json;
+				if (ts.kind == EffectiveDeltaKind::DELETED) {
+					w.op = "DELETE";
+					w.row_json = "";
+				} else if (ts.kind == EffectiveDeltaKind::ROW) {
+					w.op = ts.orig_base_hash.empty() ? "INSERT" : "UPDATE";
+					w.row_json = ts.row_json;
+				} else {
+					if (!ts.orig_base_json.empty()) {
+						w.op = "UPDATE";
+						w.row_json = ts.orig_base_json;
+					} else {
+						w.op = "DELETE";
+						w.row_json = "";
+					}
+				}
+				planned_writes.push_back(std::move(w));
+			};
+
+			auto format_state = [](const EffectiveDeltaState &s) -> string {
+				if (s.kind == EffectiveDeltaKind::DELETED) {
+					return "<DELETED>";
+				}
+				if (s.kind == EffectiveDeltaKind::ROW) {
+					return s.row_json;
+				}
+				return !s.orig_base_json.empty() ? s.orig_base_json : "<PG_BASE>";
+			};
+
+			for (auto &pk : all_keys) {
+				auto bs = GetEffectiveDelta(base_delta, pk);
+				auto os = GetEffectiveDelta(ours_delta, pk);
+				auto ts = GetEffectiveDelta(theirs_delta, pk);
+
+				bool ours_changed = !os.SameValue(bs);
+				bool theirs_changed = !ts.SameValue(bs);
+				if (!theirs_changed) {
+					continue;
+				}
+				if (!ours_changed) {
+					queue_take_theirs(pk, ts);
+					continue;
+				}
+				if (os.SameValue(ts)) {
+					continue;
+				}
+
+				BranchMergeConflict c;
+				c.table_name = tname;
+				c.pk_key = pk;
+				c.base_row = format_state(bs);
+				c.ours_row = format_state(os);
+				c.theirs_row = format_state(ts);
+
+				if (strategy == "abort") {
+					c.resolution = "UNRESOLVED";
+					conflicts.push_back(std::move(c));
+				} else if (strategy == "ours") {
+					c.resolution = "OURS";
+					conflicts.push_back(std::move(c));
+				} else {
+					c.resolution = "THEIRS";
+					conflicts.push_back(std::move(c));
+					queue_take_theirs(pk, ts);
+				}
+			}
+			continue;
+		}
+
+		// Native or frozen DuckDB table 3-way PK merge.
+		auto ours_snap = ScanNativeTableAsRowMap(*ours_cat, nullptr, ours_tbl, "MERGE BRANCH");
+		auto theirs_snap = ScanNativeTableAsRowMap(*theirs_cat, nullptr, theirs_tbl, "MERGE BRANCH");
+		if (ours_snap.pk_cols != theirs_snap.pk_cols) {
+			throw NotImplementedException("MERGE BRANCH does not support PRIMARY KEY changes on table \"%s\"", tname);
+		}
+		NativeTableSnapshot base_snap;
+		if (base_tbl) {
+			base_snap = ScanNativeTableAsRowMap(*base_cat, nullptr, *base_tbl, "MERGE BRANCH");
+			if (base_snap.pk_cols != ours_snap.pk_cols) {
+				throw NotImplementedException("MERGE BRANCH does not support PRIMARY KEY changes on table \"%s\"",
+				                              tname);
+			}
+			for (auto &bcol : base_tbl->GetColumns().Physical()) {
+				const auto &cname = bcol.Name().GetIdentifierName();
+				auto oit_col = ours_snap.col_types.find(cname);
+				auto tit_col = theirs_snap.col_types.find(cname);
+				if (oit_col == ours_snap.col_types.end() || tit_col == theirs_snap.col_types.end()) {
+					throw NotImplementedException("MERGE BRANCH does not support dropped column \"%s\" on table \"%s\"",
+					                              cname, tname);
+				}
+				if (oit_col->second != bcol.Type() || tit_col->second != bcol.Type()) {
+					throw NotImplementedException(
+					    "MERGE BRANCH does not support altered column type on \"%s\" in table \"%s\"", cname, tname);
+				}
+			}
+		}
+
 		auto &ours_cols = ours_tbl.GetColumns();
+		unordered_map<string, Value> added_in_ours_defaults;
+		unordered_map<string, Value> added_in_theirs_defaults;
+		unordered_set<string> pk_set(ours_snap.pk_cols.begin(), ours_snap.pk_cols.end());
+
+		for (auto &ocol : ours_cols.Physical()) {
+			const auto &cname = ocol.Name().GetIdentifierName();
+			if (base_snap.col_types.find(cname) == base_snap.col_types.end()) {
+				added_in_ours_defaults.emplace(cname, EvaluateAddedColumnDefault(ocol, "MERGE BRANCH"));
+			}
+		}
 		for (auto &tcol : theirs_tbl.GetColumns().Physical()) {
 			const auto &cname = tcol.Name().GetIdentifierName();
-			if (!ours_cols.ColumnExists(Identifier(cname))) {
+			auto oit_col = ours_snap.col_types.find(cname);
+			if (oit_col != ours_snap.col_types.end() && oit_col->second != tcol.Type()) {
+				throw NotImplementedException(
+				    "MERGE BRANCH does not support altered column type on \"%s\" in table \"%s\"", cname, tname);
+			}
+			if (base_snap.col_types.find(cname) == base_snap.col_types.end()) {
+				added_in_theirs_defaults.emplace(cname, EvaluateAddedColumnDefault(tcol, "MERGE BRANCH"));
+			}
+			if (oit_col == ours_snap.col_types.end()) {
 				string ddl = StringUtil::Format(
 				    "ALTER TABLE \"main\".%s ADD COLUMN %s %s%s;", SQLQuotedIdentifier::ToString(tname),
 				    SQLQuotedIdentifier::ToString(cname), tcol.Type().ToString(), FormatLocalDuckDefaultSql(tcol));
@@ -566,86 +933,264 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 			}
 		}
 
-		// 2. Three-way PK delta merge (Base = LCA, Ours = target, Theirs = source).
-		PgOverlayDeltaMap base_delta =
-		    base_tables.count(tname) ? PgOverlayHelpers::ReadDeltaMap(*base_cat, nullptr, tname) : PgOverlayDeltaMap();
-		PgOverlayDeltaMap ours_delta = PgOverlayHelpers::ReadDeltaMap(*ours_cat, nullptr, tname);
-		PgOverlayDeltaMap theirs_delta = PgOverlayHelpers::ReadDeltaMap(*theirs_cat, nullptr, tname);
-
-		std::set<string> all_keys;
-		for (auto &e : base_delta.entries) {
-			all_keys.insert(e.first);
+		vector<string> effective_non_pk_cols;
+		unordered_set<string> seen_effective;
+		for (auto &cname : ours_snap.col_names) {
+			if (!pk_set.count(cname) && seen_effective.insert(cname).second) {
+				effective_non_pk_cols.push_back(cname);
+			}
 		}
-		for (auto &e : ours_delta.entries) {
-			all_keys.insert(e.first);
-		}
-		for (auto &e : theirs_delta.entries) {
-			all_keys.insert(e.first);
+		for (auto &cname : theirs_snap.col_names) {
+			if (!pk_set.count(cname) && seen_effective.insert(cname).second) {
+				effective_non_pk_cols.push_back(cname);
+			}
 		}
 
-		auto queue_take_theirs = [&](const string &pk, const EffectiveDeltaState &ts) {
-			PlannedDeltaWrite w;
+		std::set<string> all_pks;
+		for (auto &kv : base_snap.rows) {
+			all_pks.insert(kv.first);
+		}
+		for (auto &kv : ours_snap.rows) {
+			all_pks.insert(kv.first);
+		}
+		for (auto &kv : theirs_snap.rows) {
+			all_pks.insert(kv.first);
+		}
+
+		string q_table = StringUtil::Format("\"main\".%s", SQLQuotedIdentifier::ToString(tname));
+
+		auto queue_native_insert = [&](const NativeTableRow &row) {
+			PlannedNativeWrite w;
 			w.table_name = tname;
-			w.pk_key = pk;
-			w.base_hash = ts.orig_base_hash;
-			w.base_json = ts.orig_base_json;
-			if (ts.kind == EffectiveDeltaKind::DELETED) {
-				w.op = "DELETE";
-				w.row_json = "";
-			} else if (ts.kind == EffectiveDeltaKind::ROW) {
-				w.op = ts.orig_base_hash.empty() ? "INSERT" : "UPDATE";
-				w.row_json = ts.row_json;
-			} else {
-				// Theirs reverted to PG base while ours kept base -> no-op; if ours had local change
-				// and strategy == 'theirs', delete if local insert or write base_json back.
-				if (!ts.orig_base_json.empty()) {
-					w.op = "UPDATE";
-					w.row_json = ts.orig_base_json;
-				} else {
-					w.op = "DELETE";
-					w.row_json = "";
+			vector<string> col_list;
+			vector<string> ph_list;
+			for (auto &cname : theirs_snap.col_names) {
+				col_list.push_back(SQLQuotedIdentifier::ToString(cname));
+				w.params.push_back(row.col_values.at(cname));
+				ph_list.push_back(StringUtil::Format("$%llu", static_cast<unsigned long long>(w.params.size())));
+			}
+			w.sql = StringUtil::Format("INSERT INTO %s (%s) VALUES (%s);", q_table, StringUtil::Join(col_list, ", "),
+			                           StringUtil::Join(ph_list, ", "));
+			planned_native_writes.push_back(std::move(w));
+		};
+
+		auto queue_native_delete = [&](const NativeTableRow &row) {
+			PlannedNativeWrite w;
+			w.table_name = tname;
+			string where_sql = BuildNativePkParamWhere(ours_snap.pk_cols, row.col_values, w.params);
+			w.sql = StringUtil::Format("DELETE FROM %s WHERE %s;", q_table, where_sql);
+			planned_native_writes.push_back(std::move(w));
+		};
+
+		auto queue_native_update = [&](const NativeTableRow &target_row, const vector<string> &cols_to_set) {
+			if (cols_to_set.empty()) {
+				return;
+			}
+			PlannedNativeWrite w;
+			w.table_name = tname;
+			vector<string> set_parts;
+			for (auto &cname : cols_to_set) {
+				auto vit = target_row.col_values.find(cname);
+				if (vit == target_row.col_values.end()) {
+					continue;
+				}
+				w.params.push_back(vit->second);
+				set_parts.push_back(StringUtil::Format("%s = $%llu", SQLQuotedIdentifier::ToString(cname),
+				                                       static_cast<unsigned long long>(w.params.size())));
+			}
+			if (set_parts.empty()) {
+				return;
+			}
+			string where_sql = BuildNativePkParamWhere(ours_snap.pk_cols, target_row.col_values, w.params);
+			w.sql =
+			    StringUtil::Format("UPDATE %s SET %s WHERE %s;", q_table, StringUtil::Join(set_parts, ", "), where_sql);
+			planned_native_writes.push_back(std::move(w));
+		};
+
+		auto row_changed_from_base = [&](const NativeTableRow &row, const NativeTableRow &base_row,
+		                                 const unordered_map<string, Value> &added_defaults) -> bool {
+			for (auto &cname : base_snap.col_names) {
+				if (!Value::NotDistinctFrom(row.col_values.at(cname), base_row.col_values.at(cname))) {
+					return true;
 				}
 			}
-			planned_writes.push_back(std::move(w));
+			for (auto &kv : added_defaults) {
+				auto vit = row.col_values.find(kv.first);
+				if (vit != row.col_values.end() && !Value::NotDistinctFrom(vit->second, kv.second)) {
+					return true;
+				}
+			}
+			return false;
 		};
 
-		auto format_state = [](const EffectiveDeltaState &s) -> string {
-			if (s.kind == EffectiveDeltaKind::DELETED) {
-				return "<DELETED>";
-			}
-			if (s.kind == EffectiveDeltaKind::ROW) {
-				return s.row_json;
-			}
-			return !s.orig_base_json.empty() ? s.orig_base_json : "<PG_BASE>";
-		};
+		for (auto &pk : all_pks) {
+			auto bit_r = base_snap.rows.find(pk);
+			auto oit_r = ours_snap.rows.find(pk);
+			auto tit_r = theirs_snap.rows.find(pk);
+			const NativeTableRow *b_row = bit_r != base_snap.rows.end() ? &bit_r->second : nullptr;
+			const NativeTableRow *o_row = oit_r != ours_snap.rows.end() ? &oit_r->second : nullptr;
+			const NativeTableRow *t_row = tit_r != theirs_snap.rows.end() ? &tit_r->second : nullptr;
 
-		for (auto &pk : all_keys) {
-			auto bs = GetEffectiveDelta(base_delta, pk);
-			auto os = GetEffectiveDelta(ours_delta, pk);
-			auto ts = GetEffectiveDelta(theirs_delta, pk);
-
-			bool ours_changed = !os.SameValue(bs);
-			bool theirs_changed = !ts.SameValue(bs);
-			if (!theirs_changed) {
+			if (!b_row) {
+				if (!t_row) {
+					continue;
+				}
+				if (!o_row) {
+					queue_native_insert(*t_row);
+					continue;
+				}
+				// Both branches inserted the same PK since LCA.
+				bool differs = false;
+				vector<string> cols_to_set;
+				for (auto &cname : effective_non_pk_cols) {
+					auto ov_it = o_row->col_values.find(cname);
+					auto tv_it = t_row->col_values.find(cname);
+					if (ov_it != o_row->col_values.end() && tv_it != t_row->col_values.end()) {
+						if (!Value::NotDistinctFrom(ov_it->second, tv_it->second)) {
+							differs = true;
+							cols_to_set.push_back(cname);
+						}
+					} else if (tv_it != t_row->col_values.end()) {
+						auto def_it = added_in_theirs_defaults.find(cname);
+						Value def_v = def_it != added_in_theirs_defaults.end() ? def_it->second : Value();
+						if (!Value::NotDistinctFrom(tv_it->second, def_v)) {
+							cols_to_set.push_back(cname);
+						}
+					}
+				}
+				if (!differs) {
+					queue_native_update(*t_row, cols_to_set);
+					continue;
+				}
+				BranchMergeConflict c;
+				c.table_name = tname;
+				c.pk_key = pk;
+				c.base_row = "<MISSING>";
+				c.ours_row = o_row->row_json;
+				c.theirs_row = t_row->row_json;
+				if (strategy == "abort") {
+					c.resolution = "UNRESOLVED";
+					conflicts.push_back(std::move(c));
+				} else if (strategy == "ours") {
+					c.resolution = "OURS";
+					conflicts.push_back(std::move(c));
+				} else {
+					c.resolution = "THEIRS";
+					conflicts.push_back(std::move(c));
+					queue_native_update(*t_row, cols_to_set);
+				}
 				continue;
 			}
-			if (!ours_changed) {
-				queue_take_theirs(pk, ts);
+
+			// Row existed at LCA.
+			if (!o_row && !t_row) {
 				continue;
 			}
-			if (os.SameValue(ts)) {
-				// Convergent identical change on both branches.
+			if (!o_row && t_row) {
+				if (!row_changed_from_base(*t_row, *b_row, added_in_theirs_defaults)) {
+					continue;
+				}
+				BranchMergeConflict c;
+				c.table_name = tname;
+				c.pk_key = pk;
+				c.base_row = b_row->row_json;
+				c.ours_row = "<DELETED>";
+				c.theirs_row = t_row->row_json;
+				if (strategy == "abort") {
+					c.resolution = "UNRESOLVED";
+					conflicts.push_back(std::move(c));
+				} else if (strategy == "ours") {
+					c.resolution = "OURS";
+					conflicts.push_back(std::move(c));
+				} else {
+					c.resolution = "THEIRS";
+					conflicts.push_back(std::move(c));
+					queue_native_insert(*t_row);
+				}
+				continue;
+			}
+			if (o_row && !t_row) {
+				if (!row_changed_from_base(*o_row, *b_row, added_in_ours_defaults)) {
+					queue_native_delete(*o_row);
+					continue;
+				}
+				BranchMergeConflict c;
+				c.table_name = tname;
+				c.pk_key = pk;
+				c.base_row = b_row->row_json;
+				c.ours_row = o_row->row_json;
+				c.theirs_row = "<DELETED>";
+				if (strategy == "abort") {
+					c.resolution = "UNRESOLVED";
+					conflicts.push_back(std::move(c));
+				} else if (strategy == "ours") {
+					c.resolution = "OURS";
+					conflicts.push_back(std::move(c));
+				} else {
+					c.resolution = "THEIRS";
+					conflicts.push_back(std::move(c));
+					queue_native_delete(*o_row);
+				}
 				continue;
 			}
 
-			// True 3-way conflict on primary key.
+			// Row present in base, ours, and theirs: column-wise 3-way merge.
+			bool has_conflict = false;
+			vector<string> non_conflict_theirs_cols;
+			vector<string> all_theirs_changed_cols;
+			for (auto &cname : effective_non_pk_cols) {
+				auto bv_it = b_row->col_values.find(cname);
+				auto ov_it = o_row->col_values.find(cname);
+				auto tv_it = t_row->col_values.find(cname);
+				if (bv_it != b_row->col_values.end()) {
+					bool ours_c = !Value::NotDistinctFrom(ov_it->second, bv_it->second);
+					bool theirs_c = !Value::NotDistinctFrom(tv_it->second, bv_it->second);
+					if (!theirs_c) {
+						continue;
+					}
+					all_theirs_changed_cols.push_back(cname);
+					if (!ours_c) {
+						non_conflict_theirs_cols.push_back(cname);
+					} else if (!Value::NotDistinctFrom(ov_it->second, tv_it->second)) {
+						has_conflict = true;
+					}
+				} else if (ov_it != o_row->col_values.end() && tv_it != t_row->col_values.end()) {
+					// Both branches added the same column name independently.
+					auto odef = added_in_ours_defaults.find(cname);
+					Value base_def = odef != added_in_ours_defaults.end() ? odef->second : Value();
+					bool ours_c = !Value::NotDistinctFrom(ov_it->second, base_def);
+					bool theirs_c = !Value::NotDistinctFrom(tv_it->second, base_def);
+					if (!theirs_c) {
+						continue;
+					}
+					all_theirs_changed_cols.push_back(cname);
+					if (!ours_c) {
+						non_conflict_theirs_cols.push_back(cname);
+					} else if (!Value::NotDistinctFrom(ov_it->second, tv_it->second)) {
+						has_conflict = true;
+					}
+				} else if (tv_it != t_row->col_values.end()) {
+					// Column added only in theirs: after ADD COLUMN, ours has default value.
+					auto tdef = added_in_theirs_defaults.find(cname);
+					Value base_def = tdef != added_in_theirs_defaults.end() ? tdef->second : Value();
+					if (!Value::NotDistinctFrom(tv_it->second, base_def)) {
+						all_theirs_changed_cols.push_back(cname);
+						non_conflict_theirs_cols.push_back(cname);
+					}
+				}
+			}
+
+			if (!has_conflict) {
+				queue_native_update(*t_row, non_conflict_theirs_cols);
+				continue;
+			}
+
 			BranchMergeConflict c;
 			c.table_name = tname;
 			c.pk_key = pk;
-			c.base_row = format_state(bs);
-			c.ours_row = format_state(os);
-			c.theirs_row = format_state(ts);
-
+			c.base_row = b_row->row_json;
+			c.ours_row = o_row->row_json;
+			c.theirs_row = t_row->row_json;
 			if (strategy == "abort") {
 				c.resolution = "UNRESOLVED";
 				conflicts.push_back(std::move(c));
@@ -655,15 +1200,12 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 			} else {
 				c.resolution = "THEIRS";
 				conflicts.push_back(std::move(c));
-				queue_take_theirs(pk, ts);
+				queue_native_update(*t_row, all_theirs_changed_cols);
 			}
 		}
 	}
 
-	{
-		lock_guard<mutex> guard(g_merge_conflict_lock);
-		g_last_merge_conflicts = conflicts;
-	}
+	GraftContextDiagnosticsState::Get(context).last_merge_conflicts = conflicts;
 
 	result.conflict_count = conflicts.size();
 	if (strategy == "abort" && !conflicts.empty()) {
@@ -673,23 +1215,33 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 		return result;
 	}
 
-	// Apply planned DDL and delta records atomically via an internal connection so context stays clean for checkpoint.
-	if (!planned_ddl.empty() || !planned_writes.empty()) {
+	// Apply planned DDL, native DML, and delta records atomically inside a single transaction.
+	if (!planned_ddl.empty() || !planned_writes.empty() || !planned_native_writes.empty()) {
 		Connection merge_conn(Connection::CreateInternal(db.GetDatabase()));
 		auto q_use = merge_conn.Query("USE " + SQLQuotedIdentifier::ToString(db.GetName().GetIdentifierName()) + ";");
 		if (q_use->HasError()) {
 			throw InternalException("Merge failed to select database \"%s\": %s", db.GetName().GetIdentifierName(),
 			                        q_use->GetError());
 		}
-		for (auto &ddl : planned_ddl) {
-			auto res = merge_conn.Query(ddl);
-			if (res->HasError()) {
-				throw InternalException("Merge failed executing DDL (%s): %s", ddl, res->GetError());
+		merge_conn.BeginTransaction();
+		try {
+			for (auto &ddl : planned_ddl) {
+				auto res = merge_conn.Query(ddl);
+				if (res->HasError()) {
+					throw InternalException("Merge failed executing DDL (%s): %s", ddl, res->GetError());
+				}
 			}
-		}
-		if (!planned_writes.empty()) {
-			merge_conn.BeginTransaction();
-			try {
+			for (auto &nw : planned_native_writes) {
+				auto prep = merge_conn.Prepare(nw.sql);
+				if (prep->HasError()) {
+					throw InternalException("Merge failed preparing DML (%s): %s", nw.sql, prep->GetError());
+				}
+				auto res = prep->Execute(nw.params);
+				if (res->HasError()) {
+					throw InternalException("Merge failed executing DML (%s): %s", nw.sql, res->GetError());
+				}
+			}
+			if (!planned_writes.empty()) {
 				auto &live_cat = db.GetCatalog().Cast<DuckCatalog>();
 				MetaTransaction::Get(*merge_conn.context).ModifyDatabase(db, DatabaseModificationType::INSERT_DATA);
 				auto tx = live_cat.GetCatalogTransaction(*merge_conn.context);
@@ -713,12 +1265,24 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 					PgOverlayHelpers::AppendDeltaRecord(*merge_conn.context, tbl, seq_it->second++, w.pk_key, w.op,
 					                                    w.base_hash, w.row_json, w.base_json);
 				}
-				merge_conn.Commit();
-			} catch (...) {
-				merge_conn.Rollback();
-				throw;
 			}
+			merge_conn.Commit();
+		} catch (...) {
+			if (merge_conn.context->transaction.HasActiveTransaction()) {
+				merge_conn.Rollback();
+			}
+			throw;
 		}
+	}
+
+	// Commit the outer auto-commit tx so merge_conn's UpdateInfo cleanup drains before CommitMerge checkpoints.
+	if (context.transaction.HasActiveTransaction() && context.transaction.IsAutoCommit()) {
+		auto active_q = context.transaction.GetActiveQuery();
+		context.transaction.ResetActiveQuery();
+		context.transaction.Commit();
+		context.transaction.BeginTransaction();
+		context.transaction.SetReadOnly();
+		context.transaction.SetActiveQuery(active_q);
 	}
 
 	auto merge_msg =
@@ -726,14 +1290,13 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 	auto merge_commit = bm.CommitMerge(context, merge_msg, theirs_commit_id, "merge");
 
 	result.merge_commit_id = merge_commit.commit_id;
-	result.applied_changes = planned_ddl.size() + planned_writes.size();
+	result.applied_changes = planned_ddl.size() + planned_writes.size() + planned_native_writes.size();
 	result.status = "MERGED";
 	return result;
 }
 
-vector<BranchMergeConflict> BranchDiffMergeManager::GetLastMergeConflicts() {
-	lock_guard<mutex> guard(g_merge_conflict_lock);
-	return g_last_merge_conflicts;
+vector<BranchMergeConflict> BranchDiffMergeManager::GetLastMergeConflicts(ClientContext &context) {
+	return GraftContextDiagnosticsState::Get(context).last_merge_conflicts;
 }
 
 //===--------------------------------------------------------------------===//
@@ -748,24 +1311,168 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 	auto from_tables = ListMainTables(*from_cat.catalog, from_cat.scan_context);
 	auto to_tables = ListMainTables(*to_cat.catalog, to_cat.scan_context);
 
+	ValidateNoUnsupportedSchemas(*from_cat.catalog, from_cat.scan_context, "EXPORT PATCH");
+	ValidateNoUnsupportedSchemas(*to_cat.catalog, to_cat.scan_context, "EXPORT PATCH");
+
 	vector<BranchPatchStatement> ddl_stmts;
 	vector<BranchPatchStatement> dml_stmts;
 	bool has_engine = false;
 	UpstreamEngineType patch_engine = UpstreamEngineType::POSTGRES;
 
-	std::set<string> target_names;
+	std::set<string> all_names;
+	for (auto &kv : from_tables) {
+		all_names.insert(kv.first);
+	}
 	for (auto &kv : to_tables) {
-		target_names.insert(kv.first);
+		all_names.insert(kv.first);
 	}
 
-	for (auto &tname : target_names) {
+	for (auto &tname : all_names) {
 		if (!table_filter.empty() && !StringUtil::CIEquals(tname, table_filter)) {
 			continue;
 		}
-		auto &to_tbl = *to_tables.at(tname);
-		if (!PgOverlayHelpers::IsLivePgOverlay(to_tbl)) {
+		auto fit = from_tables.find(tname);
+		auto tit = to_tables.find(tname);
+		if (fit == from_tables.end() || tit == to_tables.end()) {
+			throw NotImplementedException(
+			    "EXPORT PATCH does not yet support tables added or dropped across refs (table \"%s\")", tname);
+		}
+		auto &from_tbl = *fit->second;
+		auto &to_tbl = *tit->second;
+		bool from_live = PgOverlayHelpers::IsLivePgOverlay(from_tbl);
+		bool to_live = PgOverlayHelpers::IsLivePgOverlay(to_tbl);
+		if (from_live != to_live) {
+			throw NotImplementedException(
+			    "EXPORT PATCH cannot export across overlay/frozen/native state changes for table \"%s\"", tname);
+		}
+
+		for (auto &fcol : from_tbl.GetColumns().Physical()) {
+			const auto &fname = fcol.Name().GetIdentifierName();
+			if (!to_tbl.GetColumns().ColumnExists(Identifier(fname))) {
+				throw NotImplementedException("EXPORT PATCH does not support dropped column \"%s\" on table \"%s\"",
+				                              fname, tname);
+			}
+			if (to_tbl.GetColumns().GetColumn(Identifier(fname)).Type() != fcol.Type()) {
+				throw NotImplementedException(
+				    "EXPORT PATCH does not support altered column type on \"%s\" in table \"%s\"", fname, tname);
+			}
+		}
+
+		if (!to_live) {
+			bool is_overlay_meta = PgOverlayHelpers::IsPgOverlayTable(to_tbl);
+			PgOverlayTableConfig cfg;
+			if (is_overlay_meta) {
+				cfg = PgOverlayHelpers::ParseConfig(to_tbl);
+			} else {
+				cfg.engine = UpstreamEngineType::POSTGRES;
+				cfg.pg_table = tname;
+			}
+			const auto &dialect = UpstreamFactory::GetDialect(cfg.engine);
+			string qualified_tbl = !cfg.pg_schema.empty() ? dialect.QualifyTable(cfg.pg_schema, cfg.pg_table)
+			                                              : dialect.QuoteIdent(cfg.pg_table);
+
+			auto from_snap =
+			    ScanNativeTableAsRowMap(*from_cat.catalog, from_cat.scan_context, from_tbl, "EXPORT PATCH");
+			auto to_snap = ScanNativeTableAsRowMap(*to_cat.catalog, to_cat.scan_context, to_tbl, "EXPORT PATCH");
+			if (from_snap.pk_cols != to_snap.pk_cols) {
+				throw NotImplementedException("EXPORT PATCH does not support PRIMARY KEY changes on table \"%s\"",
+				                              tname);
+			}
+
+			vector<BranchPatchStatement> table_ddls;
+			vector<BranchPatchStatement> table_dmls;
+
+			unordered_set<string> from_col_set(from_snap.col_names.begin(), from_snap.col_names.end());
+			unordered_map<string, Value> added_defaults;
+			for (auto &tcol : to_tbl.GetColumns().Physical()) {
+				const auto &cname = tcol.Name().GetIdentifierName();
+				if (!from_col_set.count(cname)) {
+					added_defaults.emplace(cname, EvaluateAddedColumnDefault(tcol, "EXPORT PATCH"));
+					BranchPatchStatement stmt;
+					stmt.table_name = tname;
+					stmt.stmt_type = "DDL";
+					stmt.sql = dialect.BuildAddColumnDdl(cfg.pg_schema, cfg.pg_table, tcol, true) + ";";
+					table_ddls.push_back(std::move(stmt));
+				}
+			}
+
+			unordered_set<string> pk_set(to_snap.pk_cols.begin(), to_snap.pk_cols.end());
+			for (auto &pk : from_snap.row_order) {
+				if (to_snap.rows.find(pk) == to_snap.rows.end()) {
+					auto &frow = from_snap.rows.at(pk);
+					string where_sql =
+					    BuildOccWhereClause(dialect, to_snap.pk_cols, from_snap.col_names, frow.col_values);
+					BranchPatchStatement stmt;
+					stmt.table_name = tname;
+					stmt.stmt_type = "DELETE";
+					stmt.sql = StringUtil::Format("DELETE FROM %s WHERE %s;", qualified_tbl, where_sql);
+					table_dmls.push_back(std::move(stmt));
+				}
+			}
+			for (auto &pk : to_snap.row_order) {
+				auto &trow = to_snap.rows.at(pk);
+				auto fit_r = from_snap.rows.find(pk);
+				if (fit_r == from_snap.rows.end()) {
+					vector<string> cols_sql;
+					vector<string> vals_sql;
+					for (auto &cname : to_snap.col_names) {
+						cols_sql.push_back(dialect.QuoteIdent(cname));
+						vals_sql.push_back(dialect.FormatLiteral(trow.col_values.at(cname)));
+					}
+					BranchPatchStatement stmt;
+					stmt.table_name = tname;
+					stmt.stmt_type = "INSERT";
+					stmt.sql = StringUtil::Format("INSERT INTO %s (%s) VALUES (%s);", qualified_tbl,
+					                              StringUtil::Join(cols_sql, ", "), StringUtil::Join(vals_sql, ", "));
+					table_dmls.push_back(std::move(stmt));
+					continue;
+				}
+				auto &frow = fit_r->second;
+				vector<string> set_parts;
+				for (auto &cname : to_snap.col_names) {
+					if (pk_set.count(cname)) {
+						continue;
+					}
+					const Value &tv = trow.col_values.at(cname);
+					auto fv_it = frow.col_values.find(cname);
+					Value base_v = fv_it != frow.col_values.end() ? fv_it->second : added_defaults.at(cname);
+					if (!Value::NotDistinctFrom(tv, base_v)) {
+						set_parts.push_back(dialect.QuoteIdent(cname) + " = " + dialect.FormatLiteral(tv));
+					}
+				}
+				if (!set_parts.empty()) {
+					string where_sql =
+					    BuildOccWhereClause(dialect, to_snap.pk_cols, from_snap.col_names, frow.col_values);
+					BranchPatchStatement stmt;
+					stmt.table_name = tname;
+					stmt.stmt_type = "UPDATE";
+					stmt.sql = StringUtil::Format("UPDATE %s SET %s WHERE %s;", qualified_tbl,
+					                              StringUtil::Join(set_parts, ", "), where_sql);
+					table_dmls.push_back(std::move(stmt));
+				}
+			}
+
+			if (table_ddls.empty() && table_dmls.empty()) {
+				continue;
+			}
+			if (!has_engine) {
+				has_engine = true;
+				patch_engine = cfg.engine;
+			} else if (patch_engine != cfg.engine) {
+				throw InvalidInputException(
+				    "Cannot EXPORT PATCH across multiple upstream engines (%s and %s) in a single script; specify a "
+				    "TABLE filter",
+				    UpstreamFactory::GetDialect(patch_engine).EngineName(), dialect.EngineName());
+			}
+			for (auto &s : table_ddls) {
+				ddl_stmts.push_back(std::move(s));
+			}
+			for (auto &s : table_dmls) {
+				dml_stmts.push_back(std::move(s));
+			}
 			continue;
 		}
+
 		auto cfg = PgOverlayHelpers::ParseConfig(to_tbl);
 		const auto &dialect = UpstreamFactory::GetDialect(cfg.engine);
 		string qualified_tbl = dialect.QualifyTable(cfg.pg_schema, cfg.pg_table);
@@ -776,11 +1483,8 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 		// 1. Schema evolution DDL for columns added beyond the mounted upstream columns.
 		unordered_set<string> pg_col_set(cfg.pg_columns.begin(), cfg.pg_columns.end());
 		unordered_set<string> from_col_set;
-		auto fit = from_tables.find(tname);
-		if (fit != from_tables.end()) {
-			for (auto &fc : fit->second->GetColumns().Physical()) {
-				from_col_set.insert(fc.Name().GetIdentifierName());
-			}
+		for (auto &fc : from_tbl.GetColumns().Physical()) {
+			from_col_set.insert(fc.Name().GetIdentifierName());
 		}
 		vector<string> active_col_names;
 		for (auto &col : to_tbl.GetColumns().Physical()) {
@@ -796,10 +1500,7 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 		}
 
 		// 2. Row-level DML with OCC WHERE guards.
-		PgOverlayDeltaMap from_delta =
-		    (fit != from_tables.end() && PgOverlayHelpers::IsLivePgOverlay(*fit->second))
-		        ? PgOverlayHelpers::ReadDeltaMap(*from_cat.catalog, from_cat.scan_context, tname)
-		        : PgOverlayDeltaMap();
+		PgOverlayDeltaMap from_delta = PgOverlayHelpers::ReadDeltaMap(*from_cat.catalog, from_cat.scan_context, tname);
 		PgOverlayDeltaMap to_delta = PgOverlayHelpers::ReadDeltaMap(*to_cat.catalog, to_cat.scan_context, tname);
 
 		auto &columns = to_tbl.GetColumns();
@@ -945,6 +1646,9 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientContext &context, const string &branch_ref,
                                                                      const string &write_conn_override,
                                                                      const string &table_filter) {
+	if (context.client_data && context.client_data->graft_sandbox_mode) {
+		throw PermissionException("PUSH BRANCH is disabled in Graft sandbox mode");
+	}
 	auto &storage = GetBranchStorage(context);
 	auto target_cat = ResolveCatalogForRef(context, storage, branch_ref);
 	auto tables = ListMainTables(*target_cat.catalog, target_cat.scan_context);
@@ -1053,7 +1757,11 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 			    item_dialect.EngineName(), tname, UpstreamFactory::GetDialect(override_engine).EngineName());
 		}
 
-		string target_conn = write_conn_override.empty() ? cfg.conn_str : write_conn_override;
+		string raw_conn = write_conn_override.empty() ? cfg.conn_str : write_conn_override;
+		string target_conn = raw_conn;
+		if (auto cred_cache = GraftCredentialCache::GetOrCreate(context)) {
+			target_conn = cred_cache->Resolve(raw_conn);
+		}
 		if (groups.find(target_conn) == groups.end()) {
 			conn_order.push_back(target_conn);
 		}
@@ -1127,7 +1835,7 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 					req.row_changes.push_back(std::move(ch));
 				}
 
-				auto commit_res = ice_client.CommitChanges(req);
+				auto commit_res = ice_client.CommitChanges(req, &context);
 				BranchPushTableResult res;
 				res.table_name = item.table_name;
 				res.inserted_rows = commit_res.inserted_rows;
@@ -1382,17 +2090,34 @@ static unique_ptr<GlobalTableFunctionState> DiffInit(ClientContext &context, Tab
 
 static void DiffExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<DiffState>();
-	idx_t count = 0;
-	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &r = state.rows[state.offset++];
-		output.SetValue(0, count, Value(r.table_name));
-		output.SetValue(1, count, Value(r.diff_type));
-		output.SetValue(2, count, Value(r.pk_key));
-		output.SetValue(3, count, r.from_is_null ? Value(LogicalType::VARCHAR) : Value(r.from_row));
-		output.SetValue(4, count, r.to_is_null ? Value(LogicalType::VARCHAR) : Value(r.to_row));
-		count++;
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	if (count == 0) {
+		return;
 	}
-	output.SetChildCardinality(count);
+	{
+		auto tbl_w = FlatVector::Writer<string_t>(output.data[0], count);
+		auto diff_w = FlatVector::Writer<string_t>(output.data[1], count);
+		auto pk_w = FlatVector::Writer<string_t>(output.data[2], count);
+		auto from_w = FlatVector::Writer<string_t>(output.data[3], count);
+		auto to_w = FlatVector::Writer<string_t>(output.data[4], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &r = state.rows[state.offset++];
+			tbl_w.WriteValue(string_t(r.table_name));
+			diff_w.WriteValue(string_t(r.diff_type));
+			pk_w.WriteValue(string_t(r.pk_key));
+			if (r.from_is_null) {
+				from_w.WriteNull();
+			} else {
+				from_w.WriteValue(string_t(r.from_row));
+			}
+			if (r.to_is_null) {
+				to_w.WriteNull();
+			} else {
+				to_w.WriteValue(string_t(r.to_row));
+			}
+		}
+	}
+	output.CheckCardinality(count);
 }
 
 // --- merge_branch(source_branch [, strategy]) ---
@@ -1441,14 +2166,14 @@ static void MergeExecute(ClientContext &context, TableFunctionInput &data_p, Dat
 	state.done = true;
 	auto &bind = data_p.bind_data->Cast<MergeBindData>();
 	auto r = BranchDiffMergeManager::MergeBranch(context, bind.source_branch, bind.strategy);
-	output.SetValue(0, 0, Value(r.source_branch));
-	output.SetValue(1, 0, Value(r.target_branch));
-	output.SetValue(2, 0, Value::UBIGINT(r.lca_commit_id));
-	output.SetValue(3, 0, Value::UBIGINT(r.merge_commit_id));
-	output.SetValue(4, 0, Value::UBIGINT(r.applied_changes));
-	output.SetValue(5, 0, Value::UBIGINT(r.conflict_count));
-	output.SetValue(6, 0, Value(r.status));
-	output.SetChildCardinality(1);
+	FlatVector::Writer<string_t>(output.data[0], 1).WriteValue(string_t(r.source_branch));
+	FlatVector::Writer<string_t>(output.data[1], 1).WriteValue(string_t(r.target_branch));
+	FlatVector::Writer<uint64_t>(output.data[2], 1).WriteValue(r.lca_commit_id);
+	FlatVector::Writer<uint64_t>(output.data[3], 1).WriteValue(r.merge_commit_id);
+	FlatVector::Writer<uint64_t>(output.data[4], 1).WriteValue(r.applied_changes);
+	FlatVector::Writer<uint64_t>(output.data[5], 1).WriteValue(r.conflict_count);
+	FlatVector::Writer<string_t>(output.data[6], 1).WriteValue(string_t(r.status));
+	output.CheckCardinality(1);
 }
 
 // --- merge_conflicts() ---
@@ -1476,24 +2201,34 @@ static unique_ptr<FunctionData> ConflictsBind(ClientContext &context, TableFunct
 
 static unique_ptr<GlobalTableFunctionState> ConflictsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto state = make_uniq<ConflictsState>();
-	state->rows = BranchDiffMergeManager::GetLastMergeConflicts();
+	state->rows = BranchDiffMergeManager::GetLastMergeConflicts(context);
 	return std::move(state);
 }
 
 static void ConflictsExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<ConflictsState>();
-	idx_t count = 0;
-	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &r = state.rows[state.offset++];
-		output.SetValue(0, count, Value(r.table_name));
-		output.SetValue(1, count, Value(r.pk_key));
-		output.SetValue(2, count, Value(r.base_row));
-		output.SetValue(3, count, Value(r.ours_row));
-		output.SetValue(4, count, Value(r.theirs_row));
-		output.SetValue(5, count, Value(r.resolution));
-		count++;
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	if (count == 0) {
+		return;
 	}
-	output.SetChildCardinality(count);
+	{
+		auto tbl_w = FlatVector::Writer<string_t>(output.data[0], count);
+		auto pk_w = FlatVector::Writer<string_t>(output.data[1], count);
+		auto base_w = FlatVector::Writer<string_t>(output.data[2], count);
+		auto ours_w = FlatVector::Writer<string_t>(output.data[3], count);
+		auto theirs_w = FlatVector::Writer<string_t>(output.data[4], count);
+		auto res_w = FlatVector::Writer<string_t>(output.data[5], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &r = state.rows[state.offset++];
+			tbl_w.WriteValue(string_t(r.table_name));
+			pk_w.WriteValue(string_t(r.pk_key));
+			base_w.WriteValue(string_t(r.base_row));
+			ours_w.WriteValue(string_t(r.ours_row));
+			theirs_w.WriteValue(string_t(r.theirs_row));
+			res_w.WriteValue(string_t(r.resolution));
+		}
+	}
+	output.CheckCardinality(count);
 }
 
 // --- export_patch(from_ref, to_ref [, table_name]) ---
@@ -1530,16 +2265,24 @@ static unique_ptr<GlobalTableFunctionState> PatchInit(ClientContext &context, Ta
 
 static void PatchExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<PatchState>();
-	idx_t count = 0;
-	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &r = state.rows[state.offset++];
-		output.SetValue(0, count, Value::UBIGINT(r.seq));
-		output.SetValue(1, count, Value(r.table_name));
-		output.SetValue(2, count, Value(r.stmt_type));
-		output.SetValue(3, count, Value(r.sql));
-		count++;
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	if (count == 0) {
+		return;
 	}
-	output.SetChildCardinality(count);
+	{
+		auto seq_w = FlatVector::Writer<uint64_t>(output.data[0], count);
+		auto tbl_w = FlatVector::Writer<string_t>(output.data[1], count);
+		auto type_w = FlatVector::Writer<string_t>(output.data[2], count);
+		auto sql_w = FlatVector::Writer<string_t>(output.data[3], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &r = state.rows[state.offset++];
+			seq_w.WriteValue(r.seq);
+			tbl_w.WriteValue(string_t(r.table_name));
+			type_w.WriteValue(string_t(r.stmt_type));
+			sql_w.WriteValue(string_t(r.sql));
+		}
+	}
+	output.CheckCardinality(count);
 }
 
 // --- push_branch_to_pg(branch_ref [, write_conn [, table_name]]) ---
@@ -1588,18 +2331,28 @@ static unique_ptr<GlobalTableFunctionState> PushInit(ClientContext &context, Tab
 
 static void PushExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
 	auto &state = data_p.global_state->Cast<PushState>();
-	idx_t count = 0;
-	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &r = state.rows[state.offset++];
-		output.SetValue(0, count, Value(r.table_name));
-		output.SetValue(1, count, Value::UBIGINT(r.inserted_rows));
-		output.SetValue(2, count, Value::UBIGINT(r.updated_rows));
-		output.SetValue(3, count, Value::UBIGINT(r.deleted_rows));
-		output.SetValue(4, count, Value::UBIGINT(r.ddl_statements));
-		output.SetValue(5, count, Value(r.status));
-		count++;
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	if (count == 0) {
+		return;
 	}
-	output.SetChildCardinality(count);
+	{
+		auto tbl_w = FlatVector::Writer<string_t>(output.data[0], count);
+		auto ins_w = FlatVector::Writer<uint64_t>(output.data[1], count);
+		auto upd_w = FlatVector::Writer<uint64_t>(output.data[2], count);
+		auto del_w = FlatVector::Writer<uint64_t>(output.data[3], count);
+		auto ddl_w = FlatVector::Writer<uint64_t>(output.data[4], count);
+		auto st_w = FlatVector::Writer<string_t>(output.data[5], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &r = state.rows[state.offset++];
+			tbl_w.WriteValue(string_t(r.table_name));
+			ins_w.WriteValue(r.inserted_rows);
+			upd_w.WriteValue(r.updated_rows);
+			del_w.WriteValue(r.deleted_rows);
+			ddl_w.WriteValue(r.ddl_statements);
+			st_w.WriteValue(string_t(r.status));
+		}
+	}
+	output.CheckCardinality(count);
 }
 
 } // namespace

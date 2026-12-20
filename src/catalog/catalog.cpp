@@ -1086,11 +1086,33 @@ CatalogEntryLookup Catalog::TryLookupEntryInternal(CatalogTransaction transactio
 		if (IsDuckCatalog() && db.HasStorageManager() && !db.GetStorageManager().InMemory()) {
 			auto &sf_storage = db.GetStorageManager().Cast<SingleFileStorageManager>();
 			if (sf_storage.IsBranched()) {
-				auto snapshot_catalog = sf_storage.GetBranchManager().ResolveAtClauseCatalog(*lookup_info.GetAtClause());
+				auto snapshot_catalog =
+				    sf_storage.GetBranchManager().ResolveAtClauseCatalog(*lookup_info.GetAtClause());
 				EntryLookupInfo stripped_lookup(lookup_info.GetCatalogType(), lookup_info.GetQualifiedName(), nullptr,
 				                                lookup_info.GetErrorContext());
 				auto sys_tx = CatalogTransaction::GetSystemTransaction(GetDatabase());
-				return snapshot_catalog->TryLookupEntry(sys_tx, stripped_lookup);
+				auto res = snapshot_catalog->TryLookupEntry(sys_tx, stripped_lookup);
+				res.catalog_pin = std::move(snapshot_catalog);
+				return res;
+			}
+		}
+	}
+	if (!lookup_info.GetAtClause() && lookup_info.AllowBranchView() && transaction.HasContext() && IsDuckCatalog() &&
+	    db.HasStorageManager() && !db.GetStorageManager().InMemory()) {
+		auto &context = transaction.GetContext();
+		if (context.client_data && !context.client_data->session_branch.empty()) {
+			auto &sf_storage = db.GetStorageManager().Cast<SingleFileStorageManager>();
+			if (sf_storage.IsBranched()) {
+				auto &bm = sf_storage.GetBranchManager();
+				if (context.client_data->session_branch != bm.GetActiveBranch()) {
+					auto snapshot_catalog = bm.ResolveBranchCatalog(context.client_data->session_branch);
+					EntryLookupInfo stripped_lookup(lookup_info.GetCatalogType(), lookup_info.GetQualifiedName(),
+					                                nullptr, lookup_info.GetErrorContext());
+					auto sys_tx = CatalogTransaction::GetSystemTransaction(GetDatabase());
+					auto res = snapshot_catalog->TryLookupEntry(sys_tx, stripped_lookup);
+					res.catalog_pin = std::move(snapshot_catalog);
+					return res;
+				}
 			}
 		}
 	}
@@ -1117,15 +1139,16 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 	auto &context = retriever.GetContext();
 	auto &schema = lookup_info.GetSchema();
 	reference_set_t<SchemaCatalogEntry> schemas;
+	const bool allow_branch_view = retriever.AllowBranchView() || lookup_info.AllowBranchView();
 	if (IsInvalidSchema(schema)) {
 		// try all schemas for this catalog
 		auto entries = GetCatalogEntries(retriever, GetName(), Identifier::InvalidSchema());
 		for (auto &entry : entries) {
 			auto transaction = GetCatalogTransaction(context);
-			auto result = TryLookupEntry(
-			    transaction,
-			    EntryLookupInfo(lookup_info, QualifiedName::FromCatalogSchema(GetName(), entry.GetSchemaPath(),
-			                                                                  lookup_info.GetEntryIdentifier())));
+			EntryLookupInfo sub_lookup(lookup_info, QualifiedName::FromCatalogSchema(GetName(), entry.GetSchemaPath(),
+			                                                                         lookup_info.GetEntryIdentifier()));
+			sub_lookup.SetAllowBranchView(allow_branch_view);
+			auto result = TryLookupEntry(transaction, sub_lookup);
 			if (result.Found()) {
 				return result;
 			}
@@ -1135,7 +1158,9 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 		}
 	} else {
 		auto transaction = GetCatalogTransaction(context);
-		auto result = TryLookupEntry(transaction, lookup_info);
+		EntryLookupInfo sub_lookup = lookup_info;
+		sub_lookup.SetAllowBranchView(allow_branch_view);
+		auto result = TryLookupEntry(transaction, sub_lookup);
 		if (result.Found()) {
 			return result;
 		}
@@ -1261,9 +1286,12 @@ CatalogEntryLookup Catalog::TryLookupEntry(CatalogEntryRetriever &retriever, con
 	bool all_errors = true;
 	ErrorData error_data;
 	CatalogEntryLookup result;
+	const bool allow_branch_view = retriever.AllowBranchView() || lookup_info.AllowBranchView();
 	for (auto &lookup : lookups) {
 		auto transaction = lookup.catalog.GetCatalogTransaction(context);
-		result = lookup.catalog.TryLookupEntry(transaction, lookup.lookup_info);
+		EntryLookupInfo effective_lookup = lookup.lookup_info;
+		effective_lookup.SetAllowBranchView(allow_branch_view);
+		result = lookup.catalog.TryLookupEntry(transaction, effective_lookup);
 		if (result.Found()) {
 			break;
 		}
@@ -1433,6 +1461,9 @@ optional_ptr<CatalogEntry> Catalog::GetEntry(CatalogEntryRetriever &retriever, c
 		D_ASSERT(if_not_found == OnEntryNotFound::RETURN_NULL);
 		return nullptr;
 	}
+	if (result.catalog_pin) {
+		retriever.PinSnapshot(std::move(result.catalog_pin));
+	}
 	return result.entry.get();
 }
 
@@ -1492,6 +1523,9 @@ optional_ptr<CatalogEntry> Catalog::GetEntryInCatalog(CatalogEntryRetriever &ret
 		result.error.Throw();
 	}
 
+	if (result.catalog_pin) {
+		retriever.PinSnapshot(std::move(result.catalog_pin));
+	}
 	return result.entry.get();
 }
 

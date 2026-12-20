@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/iceberg/avro_ocf.hpp
 //
@@ -16,6 +16,8 @@
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
+
+class ClientContext;
 
 enum class AvroTypeKind : uint8_t {
 	NULL_TYPE = 0,
@@ -104,17 +106,18 @@ struct AvroOcfCodec {
 	//! Reads and decodes all records from an Avro Object Container File buffer.
 	static AvroOcfFile ReadBuffer(const string &buffer);
 
-	//! Reads and decodes all records from an Avro Object Container File on disk.
-	static AvroOcfFile ReadFile(const string &path);
+	//! Reads and decodes all records from an Avro Object Container File on disk or DuckDB FileSystem.
+	static AvroOcfFile ReadFile(const string &path, optional_ptr<ClientContext> context = nullptr);
 
 	//! Encodes records into a complete Avro OCF byte buffer (supported codecs: "null", "deflate", "zstandard").
 	static string WriteBuffer(const string &schema_json, const vector<AvroValue> &records,
 	                          const unordered_map<string, string> &extra_metadata = {},
 	                          const string &codec = "deflate");
 
-	//! Writes an Avro OCF file atomically to disk.
+	//! Writes an Avro OCF file atomically via DuckDB FileSystem.
 	static void WriteFile(const string &path, const string &schema_json, const vector<AvroValue> &records,
-	                      const unordered_map<string, string> &extra_metadata = {}, const string &codec = "deflate");
+	                      const unordered_map<string, string> &extra_metadata = {}, const string &codec = "deflate",
+	                      optional_ptr<ClientContext> context = nullptr);
 };
 
 } // namespace duckdb

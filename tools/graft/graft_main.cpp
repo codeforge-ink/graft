@@ -1,5 +1,7 @@
 #include "duckdb.hpp"
 #include "duckdb/branch/branch_manager.hpp"
+#include "duckdb/branch/branch_types.hpp"
+#include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/net/tcp_socket.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/server/graft_server_base.hpp"
@@ -7,18 +9,25 @@
 #include "duckdb/branch/server/pg_wire_server.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 #include "utf8proc_wrapper.hpp"
+#include "yyjson.hpp"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <csignal>
+#include <cstdlib>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
@@ -35,6 +44,7 @@
 #endif
 
 using namespace duckdb;
+using namespace duckdb_yyjson;
 
 namespace {
 
@@ -81,21 +91,32 @@ Usage:
   graft serve [options]              Start wire-protocol proxy server (PostgreSQL v3 or MySQL 8.0 v10)
 
 Options:
-  --mount <uri>          Upstream URI (postgres://..., mysql://..., iceberg://..., iceberg+rest://...)
-  --store <path>         Local Graft CoW branch store file (default: ./graft.db)
-  --schema <name>        Upstream schema/database override (PG default: public, MySQL default: URI database)
-  --protocol <mode>      Wire proxy protocol for 'graft serve': auto | pg | mysql (default: auto)
-  --listen <host:port>   Listen address for 'graft serve' (default: 127.0.0.1:5433 for PG, 127.0.0.1:3307 for MySQL)
-  -c <sql>               Execute SQL command(s) and exit
-  -v, --verbose          Log incoming SQL statements in 'graft serve' mode
-  -h, --help             Show this help message
+  --mount <uri>              Upstream URI (postgres://..., mysql://..., iceberg://..., iceberg+rest://...)
+  --mount-file <path>        Read upstream URI from file (avoids exposing credentials in process argv)
+  --store <path>             Local Graft CoW branch store file (default: ./graft.db)
+  --schema <name>            Upstream schema/database override (PG default: public, MySQL default: URI database)
+  --protocol <mode>          Wire proxy protocol for 'graft serve': auto | pg | mysql (default: auto)
+  --listen <host:port>       Listen address for 'graft serve' (default: 127.0.0.1:5433 for PG, 127.0.0.1:3307 for MySQL)
+  --auth-token <token>       Require wire authentication token/password in 'graft serve' mode
+  --auth-token-file <path>   Read wire authentication token/password from file
+  --allow-unauthenticated    Allow 'graft serve' to bind to a non-loopback address without --auth-token
+  --sandbox                  Lock down external file access, MOUNT, PUSH BRANCH, COPY TO, and EXPORT DATABASE
+  --json                     Emit structured JSON output for -c queries without banner or ANSI codes
+  -c <sql>                   Execute SQL command(s) and exit
+  -v, --verbose              Log incoming SQL statements in 'graft serve' mode
+  --version                  Print Graft version and exit
+  -h, --help                 Show this help message
+
+Environment Variables:
+  GRAFT_MOUNT_URI            Default upstream URI when --mount and --mount-file are omitted
+  GRAFT_AUTH_TOKEN           Default wire authentication token when --auth-token and --auth-token-file are omitted
 
 Interactive dot-commands:
-  .help                  Show Graft SQL cheat sheet
-  .branches              List all branches (SHOW BRANCHES)
-  .tables                List mounted upstream tables (SHOW MOUNTED TABLES)
-  .log                   Show commit log of current branch
-  .quit / .exit          Exit Graft shell
+  .help                      Show Graft SQL cheat sheet
+  .branches                  List all branches (SHOW BRANCHES)
+  .tables                    List mounted upstream tables (SHOW MOUNTED TABLES)
+  .log                       Show commit log of current branch
+  .quit / .exit              Exit Graft shell
 )";
 }
 
@@ -119,6 +140,37 @@ void PrintCheatSheet() {
   FREEZE TABLE products;                          -- Materialize table locally into columnar CoW
   VACUUM BRANCHES;                                -- Mark-and-Sweep GC for unreachable CoW blocks
 )";
+}
+
+string ReadTrimmedSecretFile(const string &path, const char *flag_name) {
+	std::ifstream in(path, std::ios::in | std::ios::binary);
+	if (!in.is_open()) {
+		throw InvalidInputException("Failed to open %s file: %s", flag_name, path);
+	}
+	std::ostringstream ss;
+	ss << in.rdbuf();
+	string content = ss.str();
+	while (!content.empty() &&
+	       (content.back() == '\n' || content.back() == '\r' || content.back() == ' ' || content.back() == '\t')) {
+		content.pop_back();
+	}
+	return content;
+}
+
+void PrintJsonError(const string &message) {
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	yyjson_mut_val *root = yyjson_mut_obj(doc);
+	yyjson_mut_doc_set_root(doc, root);
+	yyjson_mut_obj_add_bool(doc, root, "ok", false);
+	yyjson_mut_obj_add_strcpy(doc, root, "error", message.c_str());
+	char *json_str = yyjson_mut_write(doc, 0, nullptr);
+	if (json_str) {
+		std::cout << json_str << "\n";
+		free(json_str);
+	} else {
+		std::cout << "{\"ok\":false,\"error\":\"JSON serialization failed\"}\n";
+	}
+	yyjson_mut_doc_free(doc);
 }
 
 string GetActiveBranchLabel(Connection &con) {
@@ -277,6 +329,105 @@ void PrintClickHouseTable(QueryResult &res) {
 	std::cout << "\xE2\x94\x98" << Ansi(ANSI_RESET) << "\n"; // ┘
 }
 
+bool ExecuteAndPrintJson(Connection &con, const string &sql) {
+	auto start = std::chrono::steady_clock::now();
+	auto res = con.Query(sql);
+	auto elapsed_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+
+	optional_ptr<QueryResult> last_res;
+	for (optional_ptr<QueryResult> cur = res.get(); cur; cur = cur->next.get()) {
+		if (cur->HasError()) {
+			PrintJsonError(cur->GetError());
+			return false;
+		}
+		last_res = cur;
+	}
+
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	yyjson_mut_val *root = yyjson_mut_obj(doc);
+	yyjson_mut_doc_set_root(doc, root);
+	yyjson_mut_obj_add_bool(doc, root, "ok", true);
+	yyjson_mut_obj_add_real(doc, root, "elapsed_sec", elapsed_sec);
+
+	yyjson_mut_val *cols_arr = yyjson_mut_arr(doc);
+	yyjson_mut_val *rows_arr = yyjson_mut_arr(doc);
+	idx_t row_count = 0;
+
+	if (last_res && last_res->ColumnCount() > 0) {
+		auto &names = last_res->GetNames();
+		idx_t ncols = last_res->ColumnCount();
+		for (idx_t c = 0; c < ncols; c++) {
+			yyjson_mut_arr_add_strcpy(doc, cols_arr, names[c].GetIdentifierName().c_str());
+		}
+		auto &col_data = last_res->Collection();
+		for (auto &chunk : col_data.Chunks()) {
+			idx_t chunk_size = chunk.size();
+			for (idx_t r = 0; r < chunk_size; r++) {
+				yyjson_mut_val *row_arr = yyjson_mut_arr(doc);
+				for (idx_t c = 0; c < ncols; c++) {
+					auto val = chunk.GetValue(c, r);
+					if (val.IsNull()) {
+						yyjson_mut_arr_add_null(doc, row_arr);
+					} else {
+						switch (val.type().id()) {
+						case LogicalTypeId::BOOLEAN:
+							yyjson_mut_arr_add_bool(doc, row_arr, BooleanValue::Get(val));
+							break;
+						case LogicalTypeId::TINYINT:
+						case LogicalTypeId::SMALLINT:
+						case LogicalTypeId::INTEGER:
+						case LogicalTypeId::BIGINT:
+							yyjson_mut_arr_add_sint(doc, row_arr, val.GetValue<int64_t>());
+							break;
+						case LogicalTypeId::UTINYINT:
+						case LogicalTypeId::USMALLINT:
+						case LogicalTypeId::UINTEGER:
+						case LogicalTypeId::UBIGINT:
+							yyjson_mut_arr_add_uint(doc, row_arr, val.GetValue<uint64_t>());
+							break;
+						case LogicalTypeId::FLOAT: {
+							double dv = static_cast<double>(FloatValue::Get(val));
+							if (std::isfinite(dv)) {
+								yyjson_mut_arr_add_real(doc, row_arr, dv);
+							} else {
+								yyjson_mut_arr_add_strcpy(doc, row_arr, val.ToString().c_str());
+							}
+							break;
+						}
+						case LogicalTypeId::DOUBLE: {
+							double dv = DoubleValue::Get(val);
+							if (std::isfinite(dv)) {
+								yyjson_mut_arr_add_real(doc, row_arr, dv);
+							} else {
+								yyjson_mut_arr_add_strcpy(doc, row_arr, val.ToString().c_str());
+							}
+							break;
+						}
+						default:
+							yyjson_mut_arr_add_strcpy(doc, row_arr, val.ToString().c_str());
+							break;
+						}
+					}
+				}
+				yyjson_mut_arr_append(rows_arr, row_arr);
+				row_count++;
+			}
+		}
+	}
+
+	yyjson_mut_obj_add_uint(doc, root, "row_count", row_count);
+	yyjson_mut_obj_add_val(doc, root, "columns", cols_arr);
+	yyjson_mut_obj_add_val(doc, root, "rows", rows_arr);
+
+	char *json_str = yyjson_mut_write(doc, 0, nullptr);
+	if (json_str) {
+		std::cout << json_str << "\n";
+		free(json_str);
+	}
+	yyjson_mut_doc_free(doc);
+	return true;
+}
+
 bool ExecuteAndPrint(Connection &con, const string &sql) {
 	auto start = std::chrono::steady_clock::now();
 	auto res = con.Query(sql);
@@ -314,6 +465,39 @@ bool ExecuteAndPrint(Connection &con, const string &sql) {
 bool HasMountedTables(Connection &con) {
 	auto res = con.Query("SHOW MOUNTED TABLES;");
 	return !res->HasError() && res->RowCount() > 0;
+}
+
+void AllowMountedIcebergDirectories(DuckDB &db, Connection &con) {
+	try {
+		con.context->RunFunctionInTransaction([&]() {
+			auto &db_mgr = DatabaseManager::Get(*con.context);
+			auto db_name = db_mgr.GetDefaultDatabase(*con.context);
+			auto attached = db_mgr.GetDatabase(*con.context, db_name);
+			if (attached && attached->GetCatalog().IsDuckCatalog()) {
+				auto &duck_cat = attached->GetCatalog().Cast<DuckCatalog>();
+				duck_cat.ScanSchemas(*con.context, [&](SchemaCatalogEntry &schema) {
+					schema.Scan(*con.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+						if (entry.internal || entry.type != CatalogType::TABLE_ENTRY) {
+							return;
+						}
+						auto &tbl = entry.Cast<DuckTableEntry>();
+						if (!PgOverlayHelpers::IsPgOverlayTable(tbl)) {
+							return;
+						}
+						auto ocfg = PgOverlayHelpers::ParseConfig(tbl);
+						if (!ocfg.iceberg_table_loc.empty()) {
+							auto local_loc = IcebergPathUtil::UriToLocalPath(ocfg.iceberg_table_loc);
+							if (!local_loc.empty() && local_loc.find("://") == string::npos) {
+								db.instance->config.AddAllowedDirectory(local_loc);
+							}
+						}
+					});
+				});
+			}
+		});
+	} catch (const std::exception &) {
+		// Best-effort collection of mounted Iceberg directories.
+	}
 }
 
 void ParseListenAddr(const string &listen_str, uint16_t default_port, string &out_host, uint16_t &out_port) {
@@ -463,11 +647,17 @@ int main(int argc, char **argv) {
 
 	bool serve_mode = false;
 	bool verbose = false;
+	bool allow_unauthenticated = false;
+	bool sandbox_mode = false;
+	bool json_mode = false;
 	string mount_uri;
+	string mount_file;
 	string store_path = "graft.db";
 	string mount_schema;
 	string protocol_mode = "auto";
 	string listen_addr;
+	string auth_token;
+	string auth_token_file;
 	string one_shot_sql;
 
 	int i = 1;
@@ -485,8 +675,16 @@ int main(int argc, char **argv) {
 			return 0;
 		} else if (arg == "-v" || arg == "--verbose") {
 			verbose = true;
+		} else if (arg == "--allow-unauthenticated") {
+			allow_unauthenticated = true;
+		} else if (arg == "--sandbox") {
+			sandbox_mode = true;
+		} else if (arg == "--json") {
+			json_mode = true;
 		} else if (arg == "--mount" && i + 1 < argc) {
 			mount_uri = argv[++i];
+		} else if (arg == "--mount-file" && i + 1 < argc) {
+			mount_file = argv[++i];
 		} else if (arg == "--store" && i + 1 < argc) {
 			store_path = argv[++i];
 		} else if (arg == "--schema" && i + 1 < argc) {
@@ -495,20 +693,84 @@ int main(int argc, char **argv) {
 			protocol_mode = StringUtil::Lower(argv[++i]);
 		} else if (arg == "--listen" && i + 1 < argc) {
 			listen_addr = argv[++i];
+		} else if (arg == "--auth-token" && i + 1 < argc) {
+			auth_token = argv[++i];
+		} else if (arg == "--auth-token-file" && i + 1 < argc) {
+			auth_token_file = argv[++i];
 		} else if (arg == "-c" && i + 1 < argc) {
 			one_shot_sql = argv[++i];
 		} else {
-			std::cerr << "Unknown option: " << arg << "\nRun 'graft --help' for usage." << std::endl;
+			std::cerr << "Unknown or incomplete option: " << arg << "\nRun 'graft --help' for usage." << std::endl;
 			return 1;
 		}
 	}
 
+	if (json_mode) {
+		g_use_ansi_color = false;
+	}
+
 	try {
+		if (mount_uri.empty() && !mount_file.empty()) {
+			mount_uri = ReadTrimmedSecretFile(mount_file, "--mount-file");
+		}
+		if (mount_uri.empty()) {
+			const char *env_mount = std::getenv("GRAFT_MOUNT_URI");
+			if (env_mount && *env_mount != '\0') {
+				mount_uri = env_mount;
+			}
+		}
+
+		if (auth_token.empty() && !auth_token_file.empty()) {
+			auth_token = ReadTrimmedSecretFile(auth_token_file, "--auth-token-file");
+		}
+		if (auth_token.empty()) {
+			const char *env_token = std::getenv("GRAFT_AUTH_TOKEN");
+			if (env_token && *env_token != '\0') {
+				auth_token = env_token;
+			}
+		}
+
+		// Validate --protocol and non-loopback authentication policy BEFORE creating or opening the .graft store.
+		if (serve_mode) {
+			if (protocol_mode != "auto" && protocol_mode != "pg" && protocol_mode != "postgres" &&
+			    protocol_mode != "postgresql" && protocol_mode != "mysql") {
+				std::cerr << "Invalid --protocol value: " << protocol_mode << " (expected auto, pg, or mysql)"
+				          << std::endl;
+				return 1;
+			}
+			string pre_host = "127.0.0.1";
+			uint16_t pre_port = 0;
+			if (!listen_addr.empty()) {
+				ParseListenAddr(listen_addr, 5433, pre_host, pre_port);
+			}
+			if (!TcpSocket::IsLoopbackHost(pre_host) && auth_token.empty() && !allow_unauthenticated) {
+				std::cerr << "Refusing to bind Graft wire server to non-loopback host '" << pre_host
+				          << "' without authentication. Provide --auth-token / --auth-token-file / GRAFT_AUTH_TOKEN, "
+				             "or pass --allow-unauthenticated to explicitly override."
+				          << std::endl;
+				return 1;
+			}
+		}
+
 		DuckDB db(store_path);
 		Connection con(db);
 
-		// Auto-mount upstream database if --mount was provided and no tables are mounted yet in this store.
+		// Always hydrate credential cache when a mount URI is supplied (even when tables are already mounted).
 		if (!mount_uri.empty()) {
+			string cred_db_path;
+			{
+				auto &db_mgr = DatabaseManager::Get(*db.instance);
+				auto attached = db_mgr.GetDatabase(db_mgr.GetDefaultDatabase());
+				if (attached && attached->HasStorageManager() && !attached->GetStorageManager().InMemory()) {
+					cred_db_path = attached->GetStorageManager().GetDBPath();
+				}
+			}
+			auto cred_cache = GraftCredentialCache::GetOrCreate(*db.instance, cred_db_path);
+			if (cred_cache) {
+				auto parsed_cred = UpstreamConnectionParams::Parse(mount_uri);
+				cred_cache->Store(parsed_cred.ToRedactedString(), mount_uri);
+			}
+
 			if (!HasMountedTables(con)) {
 				string mount_sql = "MOUNT '" + StringUtil::Replace(mount_uri, "'", "''") + "'";
 				if (!mount_schema.empty()) {
@@ -517,33 +779,62 @@ int main(int argc, char **argv) {
 				mount_sql += ";";
 				auto mres = con.Query(mount_sql);
 				if (mres->HasError()) {
-					std::cerr << "Failed to mount upstream database: " << mres->GetError() << std::endl;
+					if (json_mode) {
+						PrintJsonError("Failed to mount upstream database: " + mres->GetError());
+					} else {
+						std::cerr << "Failed to mount upstream database: " << mres->GetError() << std::endl;
+					}
 					return 1;
 				}
 				auto cres = con.Query("COMMIT BRANCH 'initial upstream mount';");
 				if (cres->HasError()) {
-					std::cerr << "Failed to commit initial mount: " << cres->GetError() << std::endl;
+					if (json_mode) {
+						PrintJsonError("Failed to commit initial mount: " + cres->GetError());
+					} else {
+						std::cerr << "Failed to commit initial mount: " << cres->GetError() << std::endl;
+					}
 					return 1;
 				}
-				auto parsed = UpstreamConnectionParams::Parse(mount_uri);
-				if (!mount_schema.empty()) {
-					parsed.schema = mount_schema;
+				if (!json_mode) {
+					auto parsed = UpstreamConnectionParams::Parse(mount_uri);
+					if (!mount_schema.empty()) {
+						parsed.schema = mount_schema;
+					}
+					std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Mounted "
+					          << parsed.ToRedactedString() << " (" << mres->RowCount() << " tables, 0 rows copied)"
+					          << std::endl;
 				}
-				std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Mounted "
-				          << parsed.ToRedactedString() << " (" << mres->RowCount() << " tables, 0 rows copied)"
-				          << std::endl;
-			} else {
+			} else if (!json_mode) {
 				std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Opened existing store '"
 				          << store_path << "' (branch: " << Ansi(ANSI_GREEN) << GetActiveBranchLabel(con)
 				          << Ansi(ANSI_RESET) << ")" << std::endl;
 			}
-		} else {
+		} else if (!json_mode) {
 			std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Opened store '" << store_path
 			          << "' (branch: " << Ansi(ANSI_GREEN) << GetActiveBranchLabel(con) << Ansi(ANSI_RESET) << ")"
 			          << std::endl;
 		}
 
+		// Apply sandbox after initial --mount and Iceberg directory allowlisting.
+		if (sandbox_mode) {
+			AllowMountedIcebergDirectories(db, con);
+			if (con.context && con.context->client_data) {
+				con.context->client_data->graft_sandbox_mode = true;
+			}
+			auto ext_res = con.Query("SET enable_external_access = false;");
+			if (ext_res->HasError()) {
+				throw InvalidInputException("Failed to enable sandbox external access lock: %s", ext_res->GetError());
+			}
+			auto lock_res = con.Query("SET lock_configuration = true;");
+			if (lock_res->HasError()) {
+				throw InvalidInputException("Failed to lock sandbox configuration: %s", lock_res->GetError());
+			}
+		}
+
 		if (!one_shot_sql.empty()) {
+			if (json_mode) {
+				return ExecuteAndPrintJson(con, one_shot_sql) ? 0 : 1;
+			}
 			return ExecuteAndPrint(con, one_shot_sql) ? 0 : 1;
 		}
 
@@ -553,12 +844,8 @@ int main(int argc, char **argv) {
 				use_mysql = true;
 			} else if (protocol_mode == "pg" || protocol_mode == "postgres" || protocol_mode == "postgresql") {
 				use_mysql = false;
-			} else if (protocol_mode == "auto") {
-				use_mysql = (DetectStoreEngine(con, mount_uri) == UpstreamEngineType::MYSQL);
 			} else {
-				std::cerr << "Invalid --protocol value: " << protocol_mode << " (expected auto, pg, or mysql)"
-				          << std::endl;
-				return 1;
+				use_mysql = (DetectStoreEngine(con, mount_uri) == UpstreamEngineType::MYSQL);
 			}
 
 			GraftServerConfig cfg;
@@ -571,11 +858,15 @@ int main(int argc, char **argv) {
 			}
 			cfg.default_branch = GetActiveBranchLabel(con);
 			cfg.verbose = verbose;
+			cfg.auth_token = auth_token;
+			cfg.sandbox = sandbox_mode;
 
-			if (!TcpSocket::IsLoopbackHost(cfg.listen_host)) {
+			if (!TcpSocket::IsLoopbackHost(cfg.listen_host) && cfg.auth_token.empty()) {
 				std::cerr << Ansi(ANSI_RED) << "Warning: " << Ansi(ANSI_RESET)
 				          << "Graft wire server is binding to non-loopback host '" << cfg.listen_host
-				          << "' with no authentication enabled. Restrict network access accordingly." << std::endl;
+				          << "' with no authentication enabled (--allow-unauthenticated). Restrict network access "
+				             "accordingly."
+				          << std::endl;
 			}
 
 			unique_ptr<GraftWireServerBase> server;
@@ -657,7 +948,11 @@ int main(int argc, char **argv) {
 		}
 		return 0;
 	} catch (const std::exception &ex) {
-		std::cerr << "Fatal error: " << ex.what() << std::endl;
+		if (json_mode) {
+			PrintJsonError(ex.what());
+		} else {
+			std::cerr << "Fatal error: " << ex.what() << std::endl;
+		}
 		return 1;
 	}
 }

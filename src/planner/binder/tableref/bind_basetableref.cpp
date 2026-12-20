@@ -1,6 +1,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension_helper.hpp"
@@ -19,8 +20,21 @@
 #include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
+#include "duckdb/storage/storage_manager.hpp"
 
 namespace duckdb {
+
+struct BranchViewLookupGuard {
+	explicit BranchViewLookupGuard(CatalogEntryRetriever &retriever_p, bool allow)
+	    : retriever(retriever_p), prev(retriever_p.AllowBranchView()) {
+		retriever.SetAllowBranchView(allow);
+	}
+	~BranchViewLookupGuard() {
+		retriever.SetAllowBranchView(prev);
+	}
+	CatalogEntryRetriever &retriever;
+	bool prev;
+};
 
 static bool TryLoadExtensionForReplacementScan(ClientContext &context, const string &table_name) {
 	auto lower_name = StringUtil::Lower(table_name);
@@ -182,8 +196,12 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 	// resolve the catalog/schema qualification for the lookup only - the reference itself keeps the name as written,
 	// which is what name extraction and replacement scans report
 	auto bound_name = BindTableName(entry_retriever, ref.GetQualifiedName());
-	auto table_or_view =
-	    entry_retriever.GetEntry(EntryLookupInfo(table_lookup, bound_name), OnEntryNotFound::RETURN_NULL);
+	optional_ptr<CatalogEntry> table_or_view;
+	{
+		BranchViewLookupGuard branch_view_guard(entry_retriever, !binding_dml_target);
+		table_or_view =
+		    entry_retriever.GetEntry(EntryLookupInfo(table_lookup, bound_name), OnEntryNotFound::RETURN_NULL);
+	}
 	// we still didn't find the table
 	if (GetBindingMode() == BindingMode::EXTRACT_NAMES || GetBindingMode() == BindingMode::EXTRACT_QUALIFIED_NAMES) {
 		if (!table_or_view || table_or_view->type == CatalogType::TABLE_ENTRY) {
@@ -248,6 +266,7 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 		// could not find an alternative: bind again to get the error
 		// note: this will always throw when using DuckDB as a catalog, but a second look-up might succeed
 		// in catalogs that do not have transactional DDL
+		BranchViewLookupGuard branch_view_guard(entry_retriever, !binding_dml_target);
 		table_or_view =
 		    entry_retriever.GetEntry(EntryLookupInfo(table_lookup, bound_name), OnEntryNotFound::THROW_EXCEPTION);
 	}
@@ -259,6 +278,17 @@ BoundStatement Binder::Bind(BaseTableRef &ref) {
 
 		auto &properties = GetStatementProperties();
 		properties.RegisterDBRead(table.ParentCatalog(), context);
+
+		auto &parent_cat = table.ParentCatalog();
+		if (parent_cat.IsDuckCatalog()) {
+			auto &attached = parent_cat.GetAttached();
+			if (attached.HasStorageManager() && !attached.GetStorageManager().InMemory()) {
+				auto &sf_storage = attached.GetStorageManager().Cast<SingleFileStorageManager>();
+				if (sf_storage.IsBranched()) {
+					SetAlwaysRequireRebind();
+				}
+			}
+		}
 
 		unique_ptr<FunctionData> bind_data;
 		auto scan_function = table.GetScanFunction(context, bind_data, table_lookup);

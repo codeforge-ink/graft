@@ -1,11 +1,21 @@
 cff-version: 1.2.0
-message: "If you use this software, please cite it as below."
+message: "If you use Graft, please cite it as below."
+title: "Graft"
+url: "https://github.com/codeforge-ink/graft"
+repository-code: "https://github.com/codeforge-ink/graft"
+license: MIT
 authors:
-- family-names: "Raasveldt"
-  given-names: "Mark"
-  orcid: "https://orcid.org/0000-0001-5005-6844"
-- family-names: "Muehleisen"
-  given-names: "Hannes"
-  orcid: "https://orcid.org/0000-0001-8552-0029"
-title: "DuckDB"
-url: "https://github.com/duckdb/duckdb"
+  - name: "Graft Contributors"
+references:
+  - type: software
+    title: "DuckDB"
+    version: "2.0 LTS (v2.0-cyanoptera)"
+    url: "https://github.com/duckdb/duckdb"
+    authors:
+      - family-names: "Raasveldt"
+        given-names: "Mark"
+        orcid: "https://orcid.org/0000-0001-5005-6844"
+      - family-names: "Muehleisen"
+        given-names: "Hannes"
+        orcid: "https://orcid.org/0000-0001-8552-0029"
+    notes: "Upstream database engine foundation for Graft."

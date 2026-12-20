@@ -4,16 +4,14 @@ namespace duckdb {
 
 GraftWireServerBase::ActiveClientGuard::ActiveClientGuard(GraftWireServerBase &server_p, uint32_t session_id_p,
                                                           TcpSocket &sock_p)
-    : server(&server_p), session_id(session_id_p) {
+    : server(&server_p), sock(&sock_p), session_id(session_id_p) {
 	lock_guard<mutex> guard(server_p.clients_lock);
 	if (!server_p.running.load()) {
 		sock_p.Shutdown();
-#ifdef _WIN32
-		sock_p.Close();
-#endif
 		active = false;
 		return;
 	}
+	sock_p.SetCancelFlag(&server_p.running);
 	server_p.active_clients[session_id_p] = &sock_p;
 	active = true;
 }
@@ -23,11 +21,15 @@ GraftWireServerBase::ActiveClientGuard::~ActiveClientGuard() {
 		return;
 	}
 	lock_guard<mutex> guard(server->clients_lock);
+	if (sock) {
+		sock->SetCancelFlag(nullptr);
+	}
 	server->active_clients.erase(session_id);
 }
 
 GraftWireServerBase::GraftWireServerBase(DuckDB &db_p, GraftServerConfig config_p)
     : db(db_p), config(std::move(config_p)) {
+	runner.SetSandboxMode(config.sandbox);
 }
 
 GraftWireServerBase::~GraftWireServerBase() {
@@ -51,24 +53,13 @@ void GraftWireServerBase::Stop() {
 		return;
 	}
 
-	// Wake the listener without racing on listen_fd (AcceptLoop holds its own copy).
-	intptr_t lfd = listen_fd;
-	TcpSocket::ShutdownFd(lfd);
-#ifdef _WIN32
-	// Winsock shutdown() on a listening socket fails with WSAENOTCONN; close it to unblock accept().
-	TcpSocket::CloseFd(listen_fd);
-#endif
-
-	// Wake all active client sockets blocked in recv().
+	// Wake the listener and active client sockets without closing handles while worker/accept threads run.
+	TcpSocket::ShutdownFd(listen_fd);
 	{
 		lock_guard<mutex> guard(clients_lock);
 		for (auto &kv : active_clients) {
 			if (kv.second) {
 				kv.second->Shutdown();
-#ifdef _WIN32
-				// Winsock shutdown(SD_BOTH) does not reliably unblock recv() on an idle peer.
-				kv.second->Close();
-#endif
 			}
 		}
 	}
@@ -139,7 +130,7 @@ void GraftWireServerBase::RunWorker(TcpSocket client, uint32_t session_id, share
 
 void GraftWireServerBase::AcceptLoop(intptr_t lfd) {
 	while (running.load()) {
-		auto client_sock = TcpSocket::Accept(lfd);
+		auto client_sock = TcpSocket::Accept(lfd, running, 50);
 		if (!client_sock.IsValid() || !running.load()) {
 			break;
 		}
@@ -150,6 +141,11 @@ void GraftWireServerBase::AcceptLoop(intptr_t lfd) {
 		lock_guard<mutex> guard(workers_lock);
 		if (!running.load()) {
 			break;
+		}
+		if (config.max_connections > 0 && workers.size() >= config.max_connections) {
+			client_sock.Shutdown();
+			client_sock.Close();
+			continue;
 		}
 		WorkerEntry entry;
 		entry.session_id = sid;

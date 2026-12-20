@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/unordered_set.hpp"
@@ -35,6 +36,8 @@ struct TableScanBindData : public TableFunctionData {
 	unique_ptr<RowGroupOrderOptions> order_options;
 	//! Subset of partition indices to scan, if null, scan all
 	unique_ptr<unordered_set<idx_t>> partitions_to_scan;
+	//! Pinned snapshot catalog (for AT / session_branch reads) so LRU eviction cannot free it mid-scan
+	shared_ptr<DuckCatalog> snapshot_catalog_pin;
 
 public:
 	bool Equals(const FunctionData &other_p) const override {
@@ -49,6 +52,7 @@ public:
 		bind_data->order_options = order_options ? make_uniq<RowGroupOrderOptions>(*order_options) : nullptr;
 		bind_data->partitions_to_scan =
 		    partitions_to_scan ? make_uniq<unordered_set<idx_t>>(*partitions_to_scan) : nullptr;
+		bind_data->snapshot_catalog_pin = snapshot_catalog_pin;
 		return std::move(bind_data);
 	}
 };

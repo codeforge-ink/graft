@@ -10,29 +10,54 @@ Seeds a 50,000-row table in a temporary schema `bench` on PostgreSQL, then measu
   6. FREEZE TABLE + local DuckDB vectorized aggregation vs live PG overlay scan
 """
 
+import argparse
 import os
+import shutil
+import socket
 import statistics
 import subprocess
+import tempfile
 import time
 
 import psycopg
 
-GRAFT_BIN = os.path.abspath("build/reldebug/graft.exe")
-LIVE_PG_URI = "postgres://postgres:graft@127.0.0.1:5432/demo"
-BENCH_PG_URI = "postgres://postgres:graft@127.0.0.1:5432/demo?schema=bench"
-STORE_PATH = os.path.abspath("graft_bench.graft")
-PROXY_PORT = 5435
+
+def find_graft_bin() -> str:
+    env_bin = os.environ.get("GRAFT_BIN", "")
+    if env_bin and os.path.exists(env_bin):
+        return os.path.abspath(env_bin)
+    exe = "graft.exe" if os.name == "nt" else "graft"
+    for rel in (
+        os.path.join("build", "reldebug", exe),
+        os.path.join("build", "debug", exe),
+        os.path.join("build", "release", exe),
+    ):
+        if os.path.exists(rel):
+            return os.path.abspath(rel)
+    found = shutil.which(exe) or shutil.which("graft")
+    if found:
+        return found
+    raise FileNotFoundError("graft binary not found; build target 'graft' first")
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def with_schema(uri: str, schema: str) -> str:
+    sep = "&" if "?" in uri else "?"
+    return f"{uri}{sep}schema={schema}"
+
+
 NUM_ROWS = 50_000
+WARMUP_RUNS = 2
+TIMED_RUNS = 5
 
 
-def cleanup_store() -> None:
-    for p in (STORE_PATH, STORE_PATH + ".wal"):
-        if os.path.exists(p):
-            os.remove(p)
-
-
-def setup_pg_bench_table() -> None:
-    with psycopg.connect(LIVE_PG_URI, autocommit=True) as conn:
+def setup_pg_bench_table(pg_uri: str) -> None:
+    with psycopg.connect(pg_uri, autocommit=True) as conn:
         conn.execute("DROP SCHEMA IF EXISTS bench CASCADE")
         conn.execute("CREATE SCHEMA bench")
         conn.execute(
@@ -69,38 +94,81 @@ def setup_pg_bench_table() -> None:
         )
 
 
-def teardown_pg_bench_table() -> None:
-    with psycopg.connect(LIVE_PG_URI, autocommit=True) as conn:
+def teardown_pg_bench_table(pg_uri: str) -> None:
+    with psycopg.connect(pg_uri, autocommit=True) as conn:
         conn.execute("DROP SCHEMA IF EXISTS bench CASCADE")
 
 
+def bench_agg(conn, sql: str, warmup: int, runs: int) -> list:
+    for _ in range(warmup):
+        conn.execute(sql).fetchall()
+    times_ms = []
+    for _ in range(runs):
+        ts = time.perf_counter()
+        conn.execute(sql).fetchall()
+        times_ms.append((time.perf_counter() - ts) * 1000.0)
+    return times_ms
+
+
 def main() -> int:
-    print(f"Seeding {NUM_ROWS:,} rows into PostgreSQL 17.5 (schema=bench)...")
-    setup_pg_bench_table()
-    cleanup_store()
+    parser = argparse.ArgumentParser(description="Graft PostgreSQL 50K-row benchmark suite")
+    parser.add_argument(
+        "--pg-uri",
+        default=os.environ.get("GRAFT_PG_URI", "postgres://postgres:graft@127.0.0.1:5432/demo"),
+        help="PostgreSQL connection URI (without schema parameter)",
+    )
+    args = parser.parse_args()
+
+    graft_bin = find_graft_bin()
+    live_pg_uri = args.pg_uri
+    bench_pg_uri = with_schema(live_pg_uri, "bench")
+    proxy_port = free_port()
+    tmp_dir = tempfile.mkdtemp(prefix="graft_bench_")
+    store_path = os.path.join(tmp_dir, "graft_bench.graft")
+
+    print(f"Seeding {NUM_ROWS:,} rows into PostgreSQL (schema=bench)...")
+    setup_pg_bench_table(live_pg_uri)
 
     try:
         # 1. Measure MOUNT cold startup (0 rows copied!)
         t0 = time.perf_counter()
         subprocess.run(
-            [GRAFT_BIN, "--mount", BENCH_PG_URI, "--store", STORE_PATH, "-c", "SHOW MOUNTED TABLES;"],
+            [graft_bin, "--mount", bench_pg_uri, "--store", store_path, "-c", "SHOW MOUNTED TABLES;"],
             capture_output=True,
             text=True,
             check=True,
         )
         mount_ms = (time.perf_counter() - t0) * 1000.0
-        size_after_mount = os.path.getsize(STORE_PATH)
+        size_after_mount = os.path.getsize(store_path)
 
         # Start graft serve for warm in-process protocol timing
         server = subprocess.Popen(
-            [GRAFT_BIN, "serve", "--store", STORE_PATH, "--listen", f"127.0.0.1:{PROXY_PORT}"],
+            [graft_bin, "serve", "--store", store_path, "--listen", f"127.0.0.1:{proxy_port}"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
         )
         try:
-            time.sleep(1.5)
-            with psycopg.connect(f"postgres://postgres@127.0.0.1:{PROXY_PORT}/demo", autocommit=True) as conn:
+            deadline = time.time() + 15.0
+            ready = False
+            while time.time() < deadline:
+                if server.poll() is not None:
+                    raise RuntimeError(f"graft serve exited early:\n{server.stderr.read()}")
+                try:
+                    with socket.create_connection(("127.0.0.1", proxy_port), timeout=0.2):
+                        pass
+                    with psycopg.connect(
+                        f"postgres://postgres@127.0.0.1:{proxy_port}/demo", connect_timeout=2, autocommit=True
+                    ) as conn:
+                        conn.execute("SELECT 1").fetchall()
+                        ready = True
+                        break
+                except Exception:
+                    time.sleep(0.1)
+            if not ready:
+                raise RuntimeError("Timed out waiting for graft serve")
+
+            with psycopg.connect(f"postgres://postgres@127.0.0.1:{proxy_port}/demo", autocommit=True) as conn:
                 # 2. Measure 20x CREATE BRANCH latency
                 branch_times_ms = []
                 for i in range(1, 21):
@@ -108,7 +176,7 @@ def main() -> int:
                     conn.execute(f"CREATE BRANCH exp_{i}")
                     branch_times_ms.append((time.perf_counter() - ts) * 1000.0)
 
-                size_after_20_branches = os.path.getsize(STORE_PATH)
+                size_after_20_branches = os.path.getsize(store_path)
 
                 # 3. Measure USE BRANCH switch latency (10 switches)
                 switch_times_ms = []
@@ -129,22 +197,19 @@ def main() -> int:
                     assert len(rows) == 100
 
                 # 5. Compare live PG Overlay scan aggregation vs FREEZE TABLE local vectorized DuckDB scan
+                #    using equal warmup + timed runs for both paths.
                 agg_sql = "SELECT category, region, count(*), sum(amount) FROM events GROUP BY 1, 2"
-                ts = time.perf_counter()
-                conn.execute(agg_sql).fetchall()
-                live_overlay_agg_ms = (time.perf_counter() - ts) * 1000.0
+                live_agg_times_ms = bench_agg(conn, agg_sql, warmup=WARMUP_RUNS, runs=TIMED_RUNS)
 
                 ts = time.perf_counter()
                 conn.execute("FREEZE TABLE events")
                 freeze_ms = (time.perf_counter() - ts) * 1000.0
 
-                frozen_agg_times_ms = []
-                for _ in range(5):
-                    ts = time.perf_counter()
-                    conn.execute(agg_sql).fetchall()
-                    frozen_agg_times_ms.append((time.perf_counter() - ts) * 1000.0)
+                frozen_agg_times_ms = bench_agg(conn, agg_sql, warmup=WARMUP_RUNS, runs=TIMED_RUNS)
 
-            print("\n=== Graft v0.1 Benchmark Results (50,000-row PostgreSQL 17.5 table) ===")
+            live_mean = statistics.mean(live_agg_times_ms)
+            frozen_mean = statistics.mean(frozen_agg_times_ms)
+            print("\n=== Graft v0.1 Benchmark Results (50,000-row PostgreSQL table) ===")
             print(f"1. MOUNT (0 rows copied)            : {mount_ms:7.2f} ms (store={size_after_mount / 1024:.1f} KB)")
             print(
                 f"2. CREATE BRANCH (20 branches)      : avg {statistics.mean(branch_times_ms):5.2f} ms | "
@@ -153,11 +218,15 @@ def main() -> int:
             print(f"3. Store size after 20 CoW branches : {size_after_20_branches / 1024:.1f} KB")
             print(f"4. USE BRANCH switch (avg of 10)    : {statistics.mean(switch_times_ms):7.2f} ms")
             print(f"5. DIFF('main','exp_10') (100 rows) : {statistics.mean(diff_times_ms):7.2f} ms (0 PG queries)")
-            print(f"6. Live PG Overlay GROUP BY (50K)   : {live_overlay_agg_ms:7.2f} ms")
+            print(
+                f"6. Live PG Overlay GROUP BY (50K)   : avg {live_mean:7.2f} ms | "
+                f"median {statistics.median(live_agg_times_ms):7.2f} ms ({WARMUP_RUNS} warmup + {TIMED_RUNS} runs)"
+            )
             print(f"7. FREEZE TABLE (50K rows)          : {freeze_ms:7.2f} ms")
             print(
-                f"8. Frozen DuckDB GROUP BY (50K)     : {statistics.mean(frozen_agg_times_ms):7.2f} ms "
-                f"({live_overlay_agg_ms / statistics.mean(frozen_agg_times_ms):.1f}x faster)"
+                f"8. Frozen DuckDB GROUP BY (50K)     : avg {frozen_mean:7.2f} ms | "
+                f"median {statistics.median(frozen_agg_times_ms):7.2f} ms "
+                f"({WARMUP_RUNS} warmup + {TIMED_RUNS} runs, {live_mean / frozen_mean:.1f}x faster)"
             )
         finally:
             server.terminate()
@@ -166,8 +235,8 @@ def main() -> int:
             except subprocess.TimeoutExpired:
                 server.kill()
     finally:
-        teardown_pg_bench_table()
-        cleanup_store()
+        teardown_pg_bench_table(live_pg_uri)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
     return 0
 

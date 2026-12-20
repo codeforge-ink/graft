@@ -410,6 +410,17 @@ public:
 	void SetBindingIndexKey(bool binding_index_key);
 	bool IsBindingIndexKey() const;
 
+	struct DmlTargetBindGuard {
+		explicit DmlTargetBindGuard(Binder &binder_p) : binder(binder_p), prev(binder_p.binding_dml_target) {
+			binder.binding_dml_target = true;
+		}
+		~DmlTargetBindGuard() {
+			binder.binding_dml_target = prev;
+		}
+		Binder &binder;
+		bool prev;
+	};
+
 	StatementProperties &GetStatementProperties();
 	static void ReplaceStarExpression(unique_ptr<ParsedExpression> &expr, unique_ptr<ParsedExpression> &replacement);
 	static string ReplaceColumnsAlias(const string &alias, const string &column_name,
@@ -443,6 +454,8 @@ private:
 	bool inside_subquery = false;
 	//! Whether the key expressions of an index are being bound
 	bool binding_index_key = false;
+	//! Whether we are currently binding the mutable target table of UPDATE/DELETE/MERGE INTO
+	bool binding_dml_target = false;
 	//! The set of bound views
 	reference_set_t<ViewCatalogEntry> bound_views;
 	//! The table macros that are being expanded by this binder

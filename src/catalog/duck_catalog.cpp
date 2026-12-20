@@ -240,4 +240,12 @@ bool DuckCatalog::GetIsEncrypted() {
 	return is_encrypted;
 }
 
+void DuckCatalog::SetSnapshotOwner(const shared_ptr<DuckCatalog> &owner) {
+	snapshot_owner = owner;
+}
+
+shared_ptr<DuckCatalog> DuckCatalog::TryGetSnapshotOwner() const {
+	return snapshot_owner.lock();
+}
+
 } // namespace duckdb

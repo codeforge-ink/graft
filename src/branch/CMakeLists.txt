@@ -14,12 +14,19 @@ add_library_unity(
   mysql_wire/mysql_client.cpp
   iceberg/avro_ocf.cpp
   iceberg/iceberg_metadata.cpp
-  iceberg/iceberg_client.cpp
-  pg_overlay/pg_overlay.cpp
+  iceberg/iceberg_uri_path.cpp
+  iceberg/iceberg_catalog_client.cpp
+  iceberg/iceberg_scan_engine.cpp
+  iceberg/iceberg_commit_writer.cpp
+  pg_overlay/pg_overlay_helpers.cpp
+  pg_overlay/pg_overlay_scan.cpp
+  pg_overlay/pg_overlay_manager.cpp
   pg_overlay/pg_overlay_dml.cpp
   server/session_runner.cpp
   server/graft_server_base.cpp
   server/pg_wire_server.cpp
+  server/mysql_wire_codec_server.cpp
+  server/mysql_wire_result_encoder.cpp
   server/mysql_wire_server.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_branch>

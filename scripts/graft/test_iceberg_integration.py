@@ -24,15 +24,21 @@ import uuid
 
 
 def find_graft_bin():
+    env_bin = os.environ.get("GRAFT_BIN", "")
+    if env_bin and os.path.exists(env_bin):
+        return os.path.abspath(env_bin)
+    exe = "graft.exe" if os.name == "nt" else "graft"
     candidates = [
-        os.path.join("build", "reldebug", "graft.exe"),
-        os.path.join("build", "reldebug", "graft"),
-        os.path.join("build", "debug", "graft.exe"),
-        os.path.join("build", "debug", "graft"),
+        os.path.join("build", "reldebug", exe),
+        os.path.join("build", "debug", exe),
+        os.path.join("build", "release", exe),
     ]
     for p in candidates:
         if os.path.exists(p):
             return os.path.abspath(p)
+    found = shutil.which(exe) or shutil.which("graft")
+    if found:
+        return found
     raise FileNotFoundError("graft binary not found; build target 'graft' first")
 
 
@@ -215,7 +221,9 @@ class MiniIcebergRestServer:
                                         409,
                                         {
                                             "error": {
-                                                "message": f"Ref {ref_name} snapshot mismatch ({exp_sid} != {actual_sid})",
+                                                "message": (
+                                                    f"Ref {ref_name} snapshot mismatch ({exp_sid} != {actual_sid})"
+                                                ),
                                                 "code": 409,
                                             }
                                         },
@@ -243,7 +251,10 @@ class MiniIcebergRestServer:
                             elif act == "set-snapshot-ref":
                                 rname = upd["ref-name"]
                                 sid = upd["snapshot-id"]
-                                meta.setdefault("refs", {})[rname] = {"snapshot-id": sid, "type": upd.get("type", "branch")}
+                                meta.setdefault("refs", {})[rname] = {
+                                    "snapshot-id": sid,
+                                    "type": upd.get("type", "branch"),
+                                }
                                 if rname == "main":
                                     meta["current-snapshot-id"] = sid
 

@@ -6,6 +6,7 @@
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/common/windows_undefs.hpp"
 #include "miniz.hpp"
 #include "yyjson.hpp"
@@ -745,8 +746,20 @@ AvroValue DecodeValue(AvroBinaryReader &reader, const AvroSchema &schema) {
 				break;
 			}
 			if (count < 0) {
+				if (count == NumericLimits<int64_t>::Minimum()) {
+					throw IOException("Corrupt Avro array block count");
+				}
 				count = -count;
-				(void)reader.ReadZigzagLong(); // Block byte size
+				int64_t block_bytes = reader.ReadZigzagLong();
+				if (block_bytes < 0 || static_cast<uint64_t>(block_bytes) > reader.Remaining()) {
+					throw IOException("Corrupt Avro array block byte size");
+				}
+			}
+			if (static_cast<uint64_t>(count) > MAX_AVRO_BLOCK_BYTES ||
+			    static_cast<uint64_t>(count) > reader.Remaining() + 1) {
+				if (reader.Eof() || static_cast<uint64_t>(count) > MAX_AVRO_BLOCK_BYTES) {
+					throw IOException("Corrupt Avro array element count %lld", count);
+				}
 			}
 			for (int64_t i = 0; i < count; i++) {
 				v.array_val.push_back(DecodeValue(reader, *schema.element_schema));
@@ -763,8 +776,17 @@ AvroValue DecodeValue(AvroBinaryReader &reader, const AvroSchema &schema) {
 				break;
 			}
 			if (count < 0) {
+				if (count == NumericLimits<int64_t>::Minimum()) {
+					throw IOException("Corrupt Avro map block count");
+				}
 				count = -count;
-				(void)reader.ReadZigzagLong(); // Block byte size
+				int64_t block_bytes = reader.ReadZigzagLong();
+				if (block_bytes < 0 || static_cast<uint64_t>(block_bytes) > reader.Remaining()) {
+					throw IOException("Corrupt Avro map block byte size");
+				}
+			}
+			if (static_cast<uint64_t>(count) > reader.Remaining()) {
+				throw IOException("Corrupt Avro map entry count %lld exceeds remaining buffer", count);
 			}
 			for (int64_t i = 0; i < count; i++) {
 				string key = reader.ReadSizedBytes();
@@ -783,6 +805,44 @@ AvroValue DecodeValue(AvroBinaryReader &reader, const AvroSchema &schema) {
 	}
 	default:
 		throw IOException("Unsupported Avro schema kind %d", static_cast<int32_t>(schema.kind));
+	}
+}
+
+idx_t MinEncodedRecordBytes(const AvroSchema &schema, idx_t depth = 0) {
+	if (depth > 64) {
+		return 0;
+	}
+	switch (schema.kind) {
+	case AvroTypeKind::NULL_TYPE:
+		return 0;
+	case AvroTypeKind::BOOLEAN:
+	case AvroTypeKind::INT:
+	case AvroTypeKind::LONG:
+	case AvroTypeKind::BYTES:
+	case AvroTypeKind::STRING:
+	case AvroTypeKind::ENUM:
+	case AvroTypeKind::ARRAY:
+	case AvroTypeKind::MAP:
+		return 1;
+	case AvroTypeKind::FLOAT:
+		return 4;
+	case AvroTypeKind::DOUBLE:
+		return 8;
+	case AvroTypeKind::FIXED:
+		return schema.fixed_size;
+	case AvroTypeKind::UNION:
+		return schema.branches.empty() ? 0 : 1;
+	case AvroTypeKind::RECORD: {
+		idx_t total = 0;
+		for (auto &f : schema.fields) {
+			if (f.schema) {
+				total += MinEncodedRecordBytes(*f.schema, depth + 1);
+			}
+		}
+		return total;
+	}
+	default:
+		return 0;
 	}
 }
 
@@ -1066,8 +1126,17 @@ AvroOcfFile AvroOcfCodec::ReadBuffer(const string &buffer) {
 			break;
 		}
 		if (count < 0) {
+			if (count == NumericLimits<int64_t>::Minimum()) {
+				throw IOException("Corrupt Avro OCF metadata block count");
+			}
 			count = -count;
-			(void)reader.ReadZigzagLong();
+			int64_t block_size = reader.ReadZigzagLong();
+			if (block_size < 0 || static_cast<uint64_t>(block_size) > reader.Remaining()) {
+				throw IOException("Corrupt Avro OCF metadata block byte size");
+			}
+		}
+		if (static_cast<uint64_t>(count) > reader.Remaining() / 2) {
+			throw IOException("Corrupt Avro OCF metadata entry count %lld exceeds remaining buffer", count);
 		}
 		for (int64_t i = 0; i < count; i++) {
 			string key = reader.ReadSizedBytes();
@@ -1082,6 +1151,7 @@ AvroOcfFile AvroOcfCodec::ReadBuffer(const string &buffer) {
 	}
 	result.schema_json = schema_it->second;
 	result.schema = AvroSchema::ParseJson(result.schema_json);
+	idx_t min_rec_bytes = MinEncodedRecordBytes(*result.schema);
 
 	auto codec_it = result.metadata.find("avro.codec");
 	if (codec_it != result.metadata.end() && !codec_it->second.empty()) {
@@ -1096,7 +1166,8 @@ AvroOcfFile AvroOcfCodec::ReadBuffer(const string &buffer) {
 	while (!reader.Eof()) {
 		int64_t obj_count = reader.ReadZigzagLong();
 		int64_t block_bytes = reader.ReadZigzagLong();
-		if (obj_count < 0 || block_bytes < 0 || static_cast<idx_t>(block_bytes) > reader.Remaining()) {
+		if (obj_count < 0 || block_bytes < 0 || static_cast<uint64_t>(block_bytes) > MAX_AVRO_BLOCK_BYTES ||
+		    static_cast<uint64_t>(block_bytes) > reader.Remaining()) {
 			throw IOException("Corrupt Avro OCF block header (objects=%lld, bytes=%lld)", obj_count, block_bytes);
 		}
 		string compressed = reader.ReadRawString(static_cast<idx_t>(block_bytes));
@@ -1121,7 +1192,19 @@ AvroOcfFile AvroOcfCodec::ReadBuffer(const string &buffer) {
 		}
 
 		AvroBinaryReader block_reader(reinterpret_cast<const uint8_t *>(raw_block.data()), raw_block.size());
+		if (min_rec_bytes > 0) {
+			if (static_cast<uint64_t>(obj_count) > block_reader.Remaining() / min_rec_bytes) {
+				throw IOException(
+				    "Corrupt Avro OCF block: object count %lld exceeds decoded block capacity (%llu bytes)", obj_count,
+				    block_reader.Remaining());
+			}
+		} else if (static_cast<uint64_t>(obj_count) > MAX_AVRO_BLOCK_BYTES) {
+			throw IOException("Corrupt Avro OCF block: object count %lld exceeds maximum allowed limit", obj_count);
+		}
 		for (int64_t i = 0; i < obj_count; i++) {
+			if (min_rec_bytes > 0 && block_reader.Remaining() < min_rec_bytes) {
+				throw IOException("Truncated Avro OCF block at record %lld of %lld", i, obj_count);
+			}
 			result.records.push_back(DecodeValue(block_reader, *result.schema));
 		}
 	}
@@ -1129,16 +1212,23 @@ AvroOcfFile AvroOcfCodec::ReadBuffer(const string &buffer) {
 	return result;
 }
 
-AvroOcfFile AvroOcfCodec::ReadFile(const string &path) {
-	auto fs = FileSystem::CreateLocal();
-	auto handle = fs->OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
-	int64_t file_size = fs->GetFileSize(*handle);
+AvroOcfFile AvroOcfCodec::ReadFile(const string &path, optional_ptr<ClientContext> context) {
+	unique_ptr<FileSystem> fallback_local;
+	FileSystem &fs = [&]() -> FileSystem & {
+		if (context) {
+			return FileSystem::GetFileSystem(*context);
+		}
+		fallback_local = FileSystem::CreateLocal();
+		return *fallback_local;
+	}();
+	auto handle = fs.OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
+	int64_t file_size = fs.GetFileSize(*handle);
 	if (file_size < 0) {
 		throw IOException("Failed to determine size of Avro file \"%s\"", path);
 	}
 	string buf(static_cast<idx_t>(file_size), '\0');
 	if (file_size > 0) {
-		fs->Read(*handle, &buf[0], file_size, 0);
+		fs.Read(*handle, &buf[0], file_size, 0);
 	}
 	return ReadBuffer(buf);
 }
@@ -1195,22 +1285,35 @@ string AvroOcfCodec::WriteBuffer(const string &schema_json, const vector<AvroVal
 }
 
 void AvroOcfCodec::WriteFile(const string &path, const string &schema_json, const vector<AvroValue> &records,
-                             const unordered_map<string, string> &extra_metadata, const string &codec) {
+                             const unordered_map<string, string> &extra_metadata, const string &codec,
+                             optional_ptr<ClientContext> context) {
 	string bytes = WriteBuffer(schema_json, records, extra_metadata, codec);
-	auto fs = FileSystem::CreateLocal();
+	unique_ptr<FileSystem> fallback_local;
+	FileSystem &fs = [&]() -> FileSystem & {
+		if (context) {
+			return FileSystem::GetFileSystem(*context);
+		}
+		fallback_local = FileSystem::CreateLocal();
+		return *fallback_local;
+	}();
 	RandomEngine rng;
 	uint64_t suffix = 0;
 	rng.RandomData(reinterpret_cast<uint8_t *>(&suffix), sizeof(suffix));
 	string tmp_path = StringUtil::Format("%s.%llx.tmp", path, suffix);
 	{
 		auto handle =
-		    fs->OpenFile(tmp_path, FileOpenFlags::FILE_FLAGS_WRITE | FileOpenFlags::FILE_FLAGS_FILE_CREATE_NEW);
-		if (!bytes.empty()) {
-			fs->Write(*handle, &bytes[0], static_cast<int64_t>(bytes.size()), 0);
+		    fs.OpenFile(tmp_path, FileOpenFlags::FILE_FLAGS_WRITE | FileOpenFlags::FILE_FLAGS_FILE_CREATE_NEW);
+		idx_t written = 0;
+		while (written < bytes.size()) {
+			int64_t n = fs.Write(*handle, &bytes[written], static_cast<int64_t>(bytes.size() - written));
+			if (n <= 0) {
+				throw IOException("Failed to write Avro OCF file \"%s\"", tmp_path);
+			}
+			written += static_cast<idx_t>(n);
 		}
 		handle->Sync();
 	}
-	fs->MoveFile(tmp_path, path);
+	fs.MoveFile(tmp_path, path);
 }
 
 } // namespace duckdb

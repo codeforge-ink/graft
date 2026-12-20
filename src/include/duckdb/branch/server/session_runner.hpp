@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/server/session_runner.hpp
 //
@@ -51,6 +51,10 @@ public:
 	unique_ptr<QueryResult> ExecutePrepared(GraftSessionState &session, PreparedStatement &stmt, vector<Value> &values,
 	                                        bool verbose = false);
 
+	//! Configures Graft sandbox mode to be propagated onto session connections.
+	void SetSandboxMode(bool enabled);
+	bool IsSandboxMode() const;
+
 	//! Returns true if the session is currently in autocommit mode (outside explicit BEGIN..COMMIT).
 	static bool IsAutoCommit(const GraftSessionState &session);
 
@@ -66,10 +70,14 @@ public:
 private:
 	//! Switches the database-wide active branch to the session branch. Caller must hold the exclusive lock.
 	string EnsureSessionBranchActive(GraftSessionState &session);
+	void ApplySandboxToSessionLocked(GraftSessionState &session);
+	static bool BranchExists(Connection &con, const string &branch_name, string &out_err);
 	static bool MayChangeBranchState(const string &sql);
+	static bool MayMutateActiveBranch(const string &sql);
 
 private:
 	std::shared_mutex exec_lock;
+	bool sandbox_mode = false;
 };
 
 } // namespace duckdb

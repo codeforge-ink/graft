@@ -104,7 +104,9 @@ set(TEST_API_OBJECTS
     test_graft_mysql_server.cpp
     test_iceberg_overlay.cpp
     test_iceberg_diff_merge_push.cpp
-    test_graft_perf_optimizations.cpp)
+    test_graft_perf_optimizations.cpp
+    test_graft_concurrency.cpp
+    test_graft_tls_and_fs.cpp)
 
 if(NOT WIN32)
   set(TEST_API_OBJECTS ${TEST_API_OBJECTS} test_read_only.cpp)

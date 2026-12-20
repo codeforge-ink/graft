@@ -58,6 +58,7 @@ enum class PEGRuleId : uint32_t {
 	AttachOptions,
 	BranchStatement,
 	BranchNameRef,
+	BranchUnquotedName,
 	BranchFromClause,
 	MountSchemaClause,
 	MergeBranchStrategyClause,

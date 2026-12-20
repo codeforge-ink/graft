@@ -1,10 +1,13 @@
 #include "duckdb/branch/pg_wire/pg_protocol.hpp"
 
+#include "duckdb/branch/branch_types.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 
+#include <cmath>
 #include <cstring>
 
 namespace duckdb {
@@ -32,6 +35,14 @@ void PgSocket::SendPgMessage(char type, const vector<uint8_t> &payload) {
 	SendAll(frame.data(), frame.size());
 }
 
+void PgSocket::SetMaxMessageBytes(idx_t bytes) {
+	if (bytes == 0 || bytes > MAX_ALLOWED_MESSAGE_BYTES) {
+		throw InvalidInputException("PostgreSQL wire max_message_bytes must be between 1 and %llu bytes",
+		                            MAX_ALLOWED_MESSAGE_BYTES);
+	}
+	max_message_bytes = bytes;
+}
+
 PgMessage PgSocket::RecvPgMessage() {
 	uint8_t header[5];
 	RecvExact(header, 5);
@@ -43,6 +54,10 @@ PgMessage PgSocket::RecvPgMessage() {
 		throw IOException("Invalid PostgreSQL wire message length: %u", len);
 	}
 	idx_t payload_len = len - 4;
+	if (payload_len > max_message_bytes) {
+		throw IOException("PostgreSQL wire message exceeds maximum allowed size (%llu > %llu bytes)", payload_len,
+		                  max_message_bytes);
+	}
 	msg.payload.resize(payload_len);
 	if (payload_len > 0) {
 		RecvExact(msg.payload.data(), payload_len);
@@ -70,6 +85,11 @@ static string UrlDecode(const string &in) {
 		out.push_back(in[i]);
 	}
 	return out;
+}
+
+static bool IsSecretPgParam(const string &lower_key) {
+	return lower_key == "password" || lower_key == "token" || lower_key == "passfile" ||
+	       StringUtil::StartsWith(lower_key, "oauth2_");
 }
 
 PgConnectionParams PgConnectionParams::Parse(const string &conn_str) {
@@ -118,12 +138,26 @@ PgConnectionParams PgConnectionParams::Parse(const string &conn_str) {
 
 		// Host & port
 		if (!rest.empty()) {
-			auto colon_pos = rest.rfind(':');
-			if (colon_pos != string::npos) {
-				params.host = rest.substr(0, colon_pos);
-				params.port = NumericCast<uint16_t>(std::stoul(rest.substr(colon_pos + 1)));
+			if (rest.front() == '[') {
+				auto close_pos = rest.find(']');
+				if (close_pos == string::npos) {
+					throw InvalidInputException("Invalid IPv6 host in PostgreSQL connection string");
+				}
+				params.host = rest.substr(1, close_pos - 1);
+				if (close_pos + 1 < rest.size()) {
+					if (rest[close_pos + 1] != ':') {
+						throw InvalidInputException("Invalid host/port in PostgreSQL connection string");
+					}
+					params.port = SafeParseUint16(rest.substr(close_pos + 2), "port");
+				}
 			} else {
-				params.host = rest;
+				auto colon_pos = rest.rfind(':');
+				if (colon_pos != string::npos) {
+					params.host = rest.substr(0, colon_pos);
+					params.port = SafeParseUint16(rest.substr(colon_pos + 1), "port");
+				} else {
+					params.host = rest;
+				}
 			}
 		}
 
@@ -138,6 +172,14 @@ PgConnectionParams PgConnectionParams::Parse(const string &conn_str) {
 				auto v = UrlDecode(pair.substr(eq + 1));
 				if (k == "schema" && !v.empty()) {
 					params.schema = v;
+				} else if (k == "sslmode" && !v.empty()) {
+					params.sslmode = v;
+				} else if (k == "password") {
+					if (params.password.empty()) {
+						params.password = v;
+					}
+				} else if (!IsSecretPgParam(k) && !v.empty()) {
+					params.extra_params.emplace_back(k, v);
 				}
 			}
 		}
@@ -161,7 +203,7 @@ PgConnectionParams PgConnectionParams::Parse(const string &conn_str) {
 		if (k == "host" || k == "hostaddr") {
 			params.host = v;
 		} else if (k == "port") {
-			params.port = NumericCast<uint16_t>(std::stoul(v));
+			params.port = SafeParseUint16(v, "port");
 		} else if (k == "user") {
 			params.user = v;
 		} else if (k == "password") {
@@ -170,13 +212,24 @@ PgConnectionParams PgConnectionParams::Parse(const string &conn_str) {
 			params.database = v;
 		} else if (k == "schema") {
 			params.schema = v;
+		} else if (k == "sslmode" && !v.empty()) {
+			params.sslmode = v;
+		} else if (!IsSecretPgParam(k) && !v.empty()) {
+			params.extra_params.emplace_back(k, v);
 		}
 	}
 	return params;
 }
 
 string PgConnectionParams::ToRedactedString() const {
-	return StringUtil::Format("postgres://%s@%s:%u/%s?schema=%s", user, host, port, database, schema);
+	string out = StringUtil::Format("postgres://%s@%s:%u/%s?schema=%s", user, host, port, database, schema);
+	if (!sslmode.empty()) {
+		out += "&sslmode=" + sslmode;
+	}
+	for (auto &kv : extra_params) {
+		out += "&" + kv.first + "=" + kv.second;
+	}
+	return out;
 }
 
 //===--------------------------------------------------------------------===//
@@ -261,8 +314,9 @@ LogicalType PgWireCodec::PgOidToDuckType(uint32_t oid) {
 	case PgOid::FLOAT4:
 		return LogicalType::FLOAT;
 	case PgOid::FLOAT8:
-	case PgOid::NUMERIC:
 		return LogicalType::DOUBLE;
+	case PgOid::NUMERIC:
+		return LogicalType::VARCHAR;
 	case PgOid::DATE:
 		return LogicalType::DATE;
 	case PgOid::TIMESTAMP:
@@ -293,8 +347,9 @@ uint32_t PgWireCodec::DuckTypeToPgOid(const LogicalType &type) {
 	case LogicalTypeId::FLOAT:
 		return PgOid::FLOAT4;
 	case LogicalTypeId::DOUBLE:
-	case LogicalTypeId::DECIMAL:
 		return PgOid::FLOAT8;
+	case LogicalTypeId::DECIMAL:
+		return PgOid::NUMERIC;
 	case LogicalTypeId::DATE:
 		return PgOid::DATE;
 	case LogicalTypeId::TIMESTAMP:
@@ -314,18 +369,36 @@ Value PgWireCodec::ParsePgTextValue(const string &text, const LogicalType &targe
 	switch (target_type.id()) {
 	case LogicalTypeId::BOOLEAN: {
 		auto lower = StringUtil::Lower(text);
-		return Value::BOOLEAN(lower == "t" || lower == "true" || lower == "1");
+		StringUtil::Trim(lower);
+		if (lower == "t" || lower == "true" || lower == "1" || lower == "y" || lower == "yes" || lower == "on") {
+			return Value::BOOLEAN(true);
+		}
+		if (lower == "f" || lower == "false" || lower == "0" || lower == "n" || lower == "no" || lower == "off") {
+			return Value::BOOLEAN(false);
+		}
+		throw InvalidInputException("Invalid BOOLEAN value \"%s\"", text);
 	}
-	case LogicalTypeId::SMALLINT:
-		return Value::SMALLINT(NumericCast<int16_t>(std::stoi(text)));
+	case LogicalTypeId::SMALLINT: {
+		int32_t v = SafeParseInt32(text, "SMALLINT");
+		if (v < NumericLimits<int16_t>::Minimum() || v > NumericLimits<int16_t>::Maximum()) {
+			throw InvalidInputException("Value \"%s\" out of range for SMALLINT", text);
+		}
+		return Value::SMALLINT(static_cast<int16_t>(v));
+	}
 	case LogicalTypeId::INTEGER:
-		return Value::INTEGER(std::stoi(text));
+		return Value::INTEGER(SafeParseInt32(text, "INTEGER"));
 	case LogicalTypeId::BIGINT:
-		return Value::BIGINT(std::stoll(text));
-	case LogicalTypeId::FLOAT:
-		return Value::FLOAT(std::stof(text));
+		return Value::BIGINT(SafeParseInt64(text, "BIGINT"));
+	case LogicalTypeId::FLOAT: {
+		double d = SafeParseDouble(text, "FLOAT");
+		float f = static_cast<float>(d);
+		if (std::isfinite(d) && !std::isfinite(f)) {
+			throw InvalidInputException("Value \"%s\" out of range for FLOAT", text);
+		}
+		return Value::FLOAT(f);
+	}
 	case LogicalTypeId::DOUBLE:
-		return Value::DOUBLE(std::stod(text));
+		return Value::DOUBLE(SafeParseDouble(text, "DOUBLE"));
 	case LogicalTypeId::VARCHAR:
 		return Value(text);
 	default:

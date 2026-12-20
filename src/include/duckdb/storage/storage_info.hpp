@@ -377,7 +377,13 @@ private:
 //! a checkpoint is performed, the active DatabaseHeader is switched by increasing the iteration count of the
 //! DatabaseHeader.
 struct DatabaseHeader {
-	static constexpr uint64_t BRANCH_MAGIC = 0x50474252414E4348ULL;
+	static constexpr uint64_t GRAFT_BRANCH_MAGIC = 0x4752414654434F57ULL;  // "GRAFTCOW"
+	static constexpr uint64_t LEGACY_BRANCH_MAGIC = 0x50474252414E4348ULL; // "PGBRANCH"
+	static constexpr uint64_t BRANCH_MAGIC = GRAFT_BRANCH_MAGIC;
+
+	static bool IsBranchMagic(uint64_t magic) {
+		return magic == GRAFT_BRANCH_MAGIC || magic == LEGACY_BRANCH_MAGIC;
+	}
 
 	//! The iteration count, increases by 1 every time the storage is checkpointed.
 	uint64_t iteration = 0;

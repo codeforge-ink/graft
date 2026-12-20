@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/upstream/upstream_client.hpp
 //
@@ -32,6 +32,8 @@ struct UpstreamConnectionParams {
 	string password;
 	string database = "postgres";
 	string schema = "public";
+	string sslmode;
+	vector<pair<string, string>> extra_params;
 	string raw_uri;
 
 	static UpstreamConnectionParams Parse(const string &conn_str);

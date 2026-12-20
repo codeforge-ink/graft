@@ -10,6 +10,7 @@
 #include "duckdb/common/exception/parser_exception.hpp"
 #include "duckdb/function/table/read_csv.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parser/expression/columnref_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -864,6 +865,9 @@ void Binder::BindCopyOptions(CopyInfo &info, const CopyFunction &function) {
 }
 
 BoundStatement Binder::Bind(CopyStatement &stmt, CopyToType copy_to_type) {
+	if (!stmt.info->is_from && context.client_data && context.client_data->graft_sandbox_mode) {
+		throw PermissionException("COPY ... TO is disabled in Graft sandbox mode");
+	}
 	BindCopyFormat(*stmt.info);
 	if (stmt.info->is_from && stmt.info->parsed_options.find("partition_path") != stmt.info->parsed_options.end()) {
 		throw InvalidInputException("Option partition_path is not supported for reading - only for writing");

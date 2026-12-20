@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/branch_diff_merge.hpp
 //
@@ -25,15 +25,6 @@ struct BranchDiffRow {
 	string to_row;
 	bool from_is_null = false;
 	bool to_is_null = false;
-};
-
-struct BranchMergeConflict {
-	string table_name;
-	string pk_key;
-	string base_row;
-	string ours_row;
-	string theirs_row;
-	string resolution; // "UNRESOLVED", "OURS", "THEIRS"
 };
 
 struct BranchMergeResult {
@@ -69,7 +60,7 @@ struct BranchDiffMergeManager {
 	static BranchMergeResult MergeBranch(ClientContext &context, const string &source_branch,
 	                                     const string &strategy = "abort");
 
-	static vector<BranchMergeConflict> GetLastMergeConflicts();
+	static vector<BranchMergeConflict> GetLastMergeConflicts(ClientContext &context);
 
 	static vector<BranchPatchStatement> ExportPatch(ClientContext &context, const string &from_ref,
 	                                                const string &to_ref, const string &table_filter = "");

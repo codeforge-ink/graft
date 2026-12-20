@@ -40,6 +40,10 @@ public:
 	void SetIsEncrypted();
 	bool GetIsEncrypted();
 
+	//! Snapshot lifetime owner (set on read-only snapshot catalogs from BranchManager).
+	void SetSnapshotOwner(const shared_ptr<DuckCatalog> &owner);
+	shared_ptr<DuckCatalog> TryGetSnapshotOwner() const;
+
 public:
 	DUCKDB_API optional_ptr<CatalogEntry> CreateSchema(CatalogTransaction transaction, CreateSchemaInfo &info) override;
 	DUCKDB_API void AlterSchema(CatalogTransaction transaction, SchemaCatalogEntry &schema,
@@ -102,6 +106,8 @@ private:
 	bool is_encrypted = false;
 	//! If is encrypted, store the encryption key_id
 	string encryption_key_id;
+	//! Weak self-reference for read-only snapshot catalogs so scans can pin shared_ptr<DuckCatalog>.
+	weak_ptr<DuckCatalog> snapshot_owner;
 };
 
 } // namespace duckdb

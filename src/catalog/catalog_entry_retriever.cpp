@@ -89,6 +89,10 @@ void CatalogEntryRetriever::Inherit(const CatalogEntryRetriever &parent) {
 	this->callback = parent.callback;
 	this->search_path = parent.search_path;
 	this->at_clause = parent.at_clause;
+	this->allow_branch_view = parent.allow_branch_view;
+	for (auto &pin : parent.pinned_snapshots) {
+		this->pinned_snapshots.push_back(pin);
+	}
 }
 
 const CatalogSearchPath &CatalogEntryRetriever::GetSearchPath() const {

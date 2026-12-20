@@ -30,7 +30,9 @@ class CatalogEntryRetriever {
 public:
 	explicit CatalogEntryRetriever(ClientContext &context) : context(context) {
 	}
-	CatalogEntryRetriever(const CatalogEntryRetriever &other) : callback(other.callback), context(other.context) {
+	CatalogEntryRetriever(const CatalogEntryRetriever &other)
+	    : callback(other.callback), context(other.context), pinned_snapshots(other.pinned_snapshots),
+	      allow_branch_view(other.allow_branch_view) {
 	}
 
 public:
@@ -78,6 +80,18 @@ public:
 	optional_ptr<BoundAtClause> GetAtClause() const;
 	void SetAtClause(optional_ptr<BoundAtClause> at_clause);
 
+	bool AllowBranchView() const {
+		return allow_branch_view;
+	}
+	void SetAllowBranchView(bool allow) {
+		allow_branch_view = allow;
+	}
+	void PinSnapshot(shared_ptr<Catalog> snapshot) {
+		if (snapshot) {
+			pinned_snapshots.push_back(std::move(snapshot));
+		}
+	}
+
 private:
 	optional_ptr<CatalogEntry> ReturnAndCallback(optional_ptr<CatalogEntry> result);
 
@@ -87,6 +101,8 @@ private:
 	ClientContext &context;
 	shared_ptr<CatalogSearchPath> search_path;
 	optional_ptr<BoundAtClause> at_clause;
+	vector<shared_ptr<Catalog>> pinned_snapshots;
+	bool allow_branch_view = false;
 };
 
 } // namespace duckdb

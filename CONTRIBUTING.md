@@ -1,134 +1,82 @@
-# Contributing
+# Contributing to Graft
+
+Thank you for contributing to **Graft** (`codeforge-ink/graft`)!
 
 ## Code of Conduct
 
-This project and everyone participating in it is governed by a [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code. Please report unacceptable behavior to [quack@duckdb.org](mailto:quack@duckdb.org).
+This project and everyone participating in it is governed by our [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you are expected to uphold this code. Please report unacceptable behavior to the `codeforge-ink/graft` maintainers via [GitHub Security Advisories / Private Maintainer Report](https://github.com/codeforge-ink/graft/security/advisories/new).
 
-## **Did you find a bug?**
+## Reporting a Bug or Requesting a Feature
 
-* **Ensure the bug was not already reported** by searching on GitHub under [Issues](https://github.com/duckdb/duckdb/issues).
-* If you're unable to find an open issue addressing the problem, [open a new one](https://github.com/duckdb/duckdb/issues/new/choose). Be sure to include a **title and clear description**, as much relevant information as possible, and a **code sample** or an **executable test case** demonstrating the expected behavior that is not occurring.
-
-## **Did you write a patch that fixes a bug?**
-
-* Great!
-* If possible, add a unit test case to make sure the issue does not occur again.
-* Make sure you run the code formatter (`make format-fix`).
-* Open a new GitHub pull request with the patch.
-* Ensure the PR description clearly describes the problem and solution. Include the relevant issue number if applicable.
-
-## Outside Contributors
-
-* Discuss your intended changes with the core team on Github
-* Announce that you are working or want to work on a specific issue
-* Avoid large pull requests - they are much less likely to be merged as they are incredibly hard to review
+* **Search existing issues first** under [codeforge-ink/graft Issues](https://github.com/codeforge-ink/graft/issues) and [Discussions](https://github.com/codeforge-ink/graft/discussions).
+* If you have found a bug, [open a new Bug Report](https://github.com/codeforge-ink/graft/issues/new/choose). Include your OS, `graft --version`, and a minimal reproducible example.
+* For general questions or feature ideas, use [GitHub Discussions](https://github.com/codeforge-ink/graft/discussions).
 
 ## Pull Requests
 
-* Do not commit/push directly to the main branch. Instead, create a fork and file a pull request.
-* When maintaining a branch, merge frequently with the main.
-* When maintaining a branch, submit pull requests to the main frequently.
-* If you are working on a bigger issue try to split it up into several smaller issues.
-* Please do not open "Draft" pull requests and ensure that you run CI on your fork + branch first before opening a PR (see CI section below). GH actions is free for public forks of open source projects.
-* We reserve full and final discretion over whether or not we will merge a pull request. Adhering to these guidelines is not a complete guarantee that your pull request will be merged.
-* Please refrain from opening pull requests to fix minor typos.
+* Fork `codeforge-ink/graft` and open a pull request against `main`—do not push directly to `main`.
+* Keep pull requests focused and reasonably sized. Split large changes into clear, reviewable milestones.
+* Add regression tests for bug fixes and new features (`test/sql/branch/*.test` or C++ API tests in `test/api/`).
+* Run the formatter (`python scripts/format.py --check` / `make format-fix`) and verify all Graft test suites pass before submitting.
+* Ensure PR descriptions clearly explain the problem, root cause, and verification steps.
 
-## CI for pull requests
+## AI Policy
 
-* Pull requests will need to pass all continuous integration checks before merging.
-* When all checks look good on your local CI, you can open a PR to run the CI on the main DuckDB repo. Submitting changes to an open pull request will move it to 'Draft' state. In that case you can mark it as "Ready for Review" once you've applied all fixes and it passes in your fork to run the public CI again ('ready for review', via the Web UI button on the bottom right).
-* Note that occasionally CI failures may be unrelated. You should check whether it's related to your changes (because if it is, that means your changes are breaking something). Otherwise, you should 1) remember to merge with main frequently and run make format-fix (sometimes you need to run generate-files) 2) check if other PR CI's are failing on the same tests (that's usually a giveaway that it's a temporary problem with the CI) and generally 3) investigate that there is no overlap between your changes and the breaking CI.
+Use of AI coding assistants is governed by [`AI_POLICY.md`](AI_POLICY.md):
 
-## Nightly CI
-
-* Packages creation and long running tests will be performed during a nightly run
-* On your fork you can trigger long running tests (NightlyTests.yml) for any branch following information from https://docs.github.com/en/actions/using-workflows/manually-running-a-workflow#running-a-workflow
+* Using AI tools as an aid for coding is welcome when **a human remains in the loop** who understands and takes full responsibility for every line submitted.
+* **Autonomous agents are not allowed** to open pull requests or post AI-generated comments/reviews.
+* Contributors must be able to explain their proposed changes and respond to maintainer questions in their own words.
 
 ## Building
 
-* To build the project, run `make`.
-* To build the project for debugging, run `make debug`.
-* For parallel builds, you can use the [Ninja](https://ninja-build.org/) build system: `GEN=ninja make`.
-  * The default number of parallel processes can lock up the system depending on the CPU-to-memory ratio. If this happens, restrict the maximum number of build processes: `CMAKE_BUILD_PARALLEL_LEVEL=4 GEN=ninja make`.
-  * Without using Ninja, build times can still be reduced by setting `CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)`.
-* To speed up rebuilds, install [ccache](https://ccache.dev/). The build system will automatically detect and use it if available.
+Graft uses **CMake + Ninja** across Linux, macOS, and Windows (MSVC):
+
+```bash
+# Configure and build using cross-platform CMakePresets.json
+cmake --preset reldebug
+cmake --build build/reldebug --target graft unittest
+
+# Or invoke CMake directly without presets
+cmake -B build/reldebug -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_UNITTESTS=ON -DBUILD_SHELL=ON
+cmake --build build/reldebug --target graft unittest
+```
+
+Use `debug` preset (`cmake --preset debug`) for Debug builds. Avoid personal paths in `CMakePresets.json`; put local overrides in gitignored `CMakeUserPresets.json` if needed.
 
 ## Testing
 
-* Unit tests can be written either using the sqllogictest framework (`.test` files) or in C++ directly. We **strongly** prefer tests to be written using the sqllogictest framework. Only write tests in C++ if you absolutely need to (e.g. when testing concurrent connections or other exotic behavior).
-* Documentation for the testing framework can be found [here](https://duckdb.org/dev/testing).
-* Write many tests.
-* Test with different types, especially numerics, strings and complex nested types.
-* Try to test unexpected/incorrect usage as well, instead of only the happy path.
-* `make unit` runs the **fast** unit tests (~one minute), `make allunit` runs **all** unit tests (~one hour).
-* Make sure **all** unit tests pass before sending a PR.
-* Slower tests should be added to the **all** unit tests. You can do this by naming the test file `.test_slow` in the sqllogictests, or by adding `[.]` after the test group in the C++ tests.
-* Look at the code coverage report of your branch and attempt to cover all code paths in the fast unit tests. Attempt to trigger exceptions as well. It is acceptable to have some exceptions not triggered (e.g. out of memory exceptions or type switch exceptions), but large branches of code should always be either covered or removed.
-* DuckDB uses GitHub Actions as its continuous integration (CI) tool. You also have the option to run GitHub Actions on your forked repository. For detailed instructions, you can refer to the [GitHub documentation](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository). Before running GitHub Actions, please ensure that you have all the Git tags from the duckdb/duckdb repository. To accomplish this, execute the following commands `git fetch <your-duckdb/duckdb-repo-remote-name> --tags` and then 
-`git push --tags` These commands will fetch all the git tags from the duckdb/duckdb repository and push them to your forked repository. This ensures that you have all the necessary tags available for your GitHub Actions workflow. 
+### Graft SQL & C++ API Suites
 
-## Formatting
+```bash
+# 1. Graft SQL branch tests
+./build/reldebug/test/unittest "test/sql/branch/*"
 
-* Use tabs for indentation, spaces for alignment.
-* Lines should not exceed 120 columns.
-* To make sure the formatting is consistent, please use version 11.0.1, installable through `python3 -m pip install clang-format==11.0.1` or `pipx install clang-format==11.0.1`.
-* `clang_format` and `black` enforce these rules automatically, use `make format-fix` to run the formatter.
-* The project also comes with an [`.editorconfig` file](https://editorconfig.org/) that corresponds to these rules.
+# 2. All Graft C++ API suites
+./build/reldebug/test/unittest "[pg_overlay],[pg_diff_merge_push],[graft_pg_server],[mysql_overlay],[mysql_diff_merge_push],[graft_mysql_server],[iceberg_overlay],[iceberg_diff_merge_push],[graft_perf],[graft_concurrency],[graft_tls]"
 
-## C++ Guidelines
+# 3. Core DuckDB regression smoke check (storage WAL, catalog, alter)
+./build/reldebug/test/unittest "test/sql/storage/wal/*,test/sql/catalog/*,test/sql/alter/*"
+```
 
-* Do not use `malloc`, prefer the use of smart pointers. Keywords `new` and `delete` are a code smell.
-* Strongly prefer the use of `unique_ptr` over `shared_ptr`, only use `shared_ptr` if you **absolutely** have to.
-* Use `const` whenever possible.
-* Do **not** import namespaces (e.g. `using std`).
-* All functions in source files in the core (`src` directory) should be part of the `duckdb` namespace.
-* When overriding a virtual method, avoid repeating virtual and always use `override` or `final`.
-* Use `[u]int(8|16|32|64)_t` instead of `int`, `long`, `uint` etc. Use `idx_t` instead of `size_t` for offsets/indices/counts of any kind.
-* Prefer using references over pointers as arguments.
-* Use `const` references for arguments of non-trivial objects (e.g. `std::vector`, ...).
-* Use C++11 for loops when possible: `for (const auto& item : items) {...}`
-* Use braces for indenting `if` statements and loops. Avoid single-line if statements and loops, especially nested ones.
-* **Class Layout:** Start out with a `public` block containing the constructor and public variables, followed by a `public` block containing public methods of the class. After that follow any private functions and private variables. For example:
-    ```cpp
-    class MyClass {
-    public:
-    	MyClass();
+### Python End-to-End Integration Suites
 
-    	int my_public_variable;
+```bash
+python scripts/graft/test_iceberg_integration.py
+python scripts/graft/test_mysql_integration.py
+python scripts/graft/test_mcp_and_cli.py
+```
 
-    public:
-    	void MyFunction();
+### Writing Tests
 
-    private:
-    	void MyPrivateFunction();
+* Prefer sqllogictest files in `test/sql/branch/*.test` for SQL syntax, branching, DDL/DML, and error-path tests.
+* Use Catch2 C++ tests in `test/api/` when testing wire servers, multi-connection concurrency, TLS, or mock upstream protocols.
+* Do not add `PRAGMA enable_verification` to new `.test` files.
 
-    private:
-    	int my_private_variable;
-    };
-    ```
-* Avoid [unnamed magic numbers](https://en.wikipedia.org/wiki/Magic_number_(programming)). Instead, use named variables that are stored in a `constexpr`.
-* [Return early](https://medium.com/swlh/return-early-pattern-3d18a41bba8). Avoid deep nested branches.
-* Do not include commented out code blocks in pull requests.
-* Always use `enum class`, never use C-style `enum`. Assign an explicit storage layout (`: uint8_t`) only if the enum is intended to be serialized. 
+## Formatting & DuckDB Engineering Standards
 
-## Error Handling
-
-* Use exceptions **only** when an error is encountered that terminates a query (e.g. parser error, table not found). Exceptions should only be used for **exceptional** situations. For regular errors that do not break the execution flow (e.g. errors you **expect** might occur) use a return value instead.
-* Try to add test cases that trigger exceptions. If an exception cannot be easily triggered using a test case then it should probably be an assertion. This is not always true (e.g. out of memory errors are exceptions, but are very hard to trigger).
-* Use `D_ASSERT` to assert. Use **assert** only when failing the assert means a programmer error. Assert should never be triggered by user input. Avoid code like `D_ASSERT(a > b + 3);` without comments or context.
-* Assert liberally, but make it clear with comments next to the assert what went wrong when the assert is triggered.
-
-## Naming Conventions
-
-* Choose descriptive names. Avoid single-letter variable names.
-* Files: lowercase separated by underscores, e.g., abstract_operator.cpp
-* Types (classes, structs, enums, typedefs, using): CamelCase starting with uppercase letter, e.g., BaseColumn
-* Variables: lowercase separated by underscores, e.g., chunk_size
-* Functions: CamelCase starting with uppercase letter, e.g., GetChunk
-* Avoid `i`, `j`, etc. in **nested** loops. Prefer to use e.g. **column_idx**, **check_idx**. In a **non-nested** loop it is permissible to use **i** as iterator index.
-* These rules are partially enforced by `clang-tidy`.
-
-## Generative AI Policy
-
-Please do not submit pull requests generated by AI (LLMs).
-Reviewing such PRs puts a considerable burden on the maintainers.
+* Use **tabs** for indentation and **spaces** for alignment; keep lines <= 120 columns.
+* Run `make format-fix` (or `python3 scripts/format.py --check` with `clang-format==11.0.1`, `black>=24`, and `cmake-format`).
+* New and modified vectorized code in `src/branch/**` must use the modern DuckDB Vector API (`Vector::Values<T>()` and `FlatVector::Writer<T>()`) rather than legacy `ToUnifiedFormat` / `Flatten`-for-read / `SetValue` loops.
+* Avoid `std::stoi`/`stoll`/`stoul`/`stof`/`stod` in `src/branch/**`; use `SafeParse*` helpers that throw `InvalidInputException`.
+* See [`AGENTS.md`](AGENTS.md) for full DuckDB C++ guidelines (smart pointers, `idx_t`, `[u]int*_t`, early returns, short comments).

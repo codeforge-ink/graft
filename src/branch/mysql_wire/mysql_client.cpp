@@ -1,5 +1,6 @@
 #include "duckdb/branch/mysql_wire/mysql_client.hpp"
 
+#include "duckdb/branch/branch_types.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -15,6 +16,10 @@ MysqlClient::~MysqlClient() {
 
 bool MysqlClient::IsConnected() const {
 	return connected && sock.IsValid();
+}
+
+bool MysqlClient::IsTlsActive() const {
+	return sock.IsTlsActive();
 }
 
 bool MysqlClient::IsSocketHealthy() const {
@@ -52,7 +57,7 @@ void MysqlClient::Connect() {
 }
 
 vector<uint8_t> MysqlClient::ComputePluginAuthResponse(const string &plugin, const string &password,
-                                                       const vector<uint8_t> &scramble) {
+                                                       const vector<uint8_t> &scramble, bool tls_active) {
 	if (plugin == "caching_sha2_password") {
 		return MysqlAuthCrypto::ComputeCachingSha2Response(password, scramble);
 	}
@@ -62,10 +67,15 @@ vector<uint8_t> MysqlClient::ComputePluginAuthResponse(const string &plugin, con
 		return out;
 	}
 	if (plugin == "sha256_password") {
-		// Trigger public key request on non-TLS connection by sending 0x01 if password is non-empty.
 		if (password.empty()) {
 			return {};
 		}
+		if (tls_active) {
+			vector<uint8_t> out(password.begin(), password.end());
+			out.push_back(0);
+			return out;
+		}
+		// Trigger public key request on non-TLS connection by sending 0x01.
 		return {0x01};
 	}
 	// Default: mysql_native_password
@@ -129,7 +139,33 @@ void MysqlClient::PerformHandshake() {
 		}
 	}
 
-	// 2. Build HandshakeResponse41 (omit DEPRECATE_EOF and MULTI_RESULTS for unambiguous packet framing).
+	// 2. Determine desired capabilities and optional TLS upgrade (CLIENT_SSL).
+	string mode = StringUtil::Lower(params.sslmode);
+	StringUtil::Trim(mode);
+	bool want_tls = false;
+	bool require_tls = false;
+	bool verify_peer = false;
+	bool verify_hostname = false;
+	if (mode.empty() || mode == "disable" || mode == "disabled") {
+		want_tls = false;
+	} else if (mode == "allow" || mode == "prefer" || mode == "preferred") {
+		want_tls = true;
+	} else if (mode == "require" || mode == "required") {
+		want_tls = true;
+		require_tls = true;
+	} else if (mode == "verify-ca" || mode == "verify_ca") {
+		want_tls = true;
+		require_tls = true;
+		verify_peer = true;
+	} else if (mode == "verify-full" || mode == "verify_identity") {
+		want_tls = true;
+		require_tls = true;
+		verify_peer = true;
+		verify_hostname = true;
+	} else {
+		throw InvalidInputException("Unsupported MySQL sslmode \"%s\"", params.sslmode);
+	}
+
 	uint32_t desired_caps = MysqlCap::LONG_PASSWORD | MysqlCap::LONG_FLAG | MysqlCap::PROTOCOL_41 |
 	                        MysqlCap::TRANSACTIONS | MysqlCap::SECURE_CONNECTION | MysqlCap::PLUGIN_AUTH;
 	if (!params.database.empty()) {
@@ -140,7 +176,27 @@ void MysqlClient::PerformHandshake() {
 		negotiated_caps |= MysqlCap::CONNECT_WITH_DB;
 	}
 
-	auto auth_resp = ComputePluginAuthResponse(active_plugin, params.password, scramble);
+	uint8_t next_seq = static_cast<uint8_t>(seq_id + 1);
+	if (want_tls) {
+		if ((server_caps & MysqlCap::SSL) == 0) {
+			if (require_tls) {
+				throw IOException("MySQL server does not support SSL/TLS (sslmode=%s)", mode);
+			}
+		} else {
+			negotiated_caps |= MysqlCap::SSL;
+			vector<uint8_t> ssl_req;
+			MysqlWireCodec::WriteUInt32LE(ssl_req, negotiated_caps);
+			MysqlWireCodec::WriteUInt32LE(ssl_req, 0x01000000);
+			MysqlWireCodec::WriteUInt8(ssl_req, static_cast<uint8_t>(MysqlCharset::UTF8MB4_GENERAL_CI));
+			for (idx_t i = 0; i < 23; i++) {
+				ssl_req.push_back(0);
+			}
+			sock.SendMysqlPacket(ssl_req, next_seq);
+			sock.StartTls(params.host, verify_peer, verify_hostname);
+		}
+	}
+
+	auto auth_resp = ComputePluginAuthResponse(active_plugin, params.password, scramble, sock.IsTlsActive());
 
 	vector<uint8_t> resp;
 	MysqlWireCodec::WriteUInt32LE(resp, negotiated_caps);
@@ -170,7 +226,6 @@ void MysqlClient::PerformHandshake() {
 		MysqlWireCodec::WriteNulString(resp, active_plugin);
 	}
 
-	uint8_t next_seq = static_cast<uint8_t>(seq_id + 1);
 	sock.SendMysqlPacket(resp, next_seq);
 
 	// 3. Process authentication exchanges until OK (0x00) or ERR (0xFF).
@@ -198,7 +253,7 @@ void MysqlClient::PerformHandshake() {
 			}
 			scramble.assign(new_data.begin(), new_data.end());
 
-			auto switch_resp = ComputePluginAuthResponse(active_plugin, params.password, scramble);
+			auto switch_resp = ComputePluginAuthResponse(active_plugin, params.password, scramble, sock.IsTlsActive());
 			uint8_t send_seq = static_cast<uint8_t>(srv_seq + 1);
 			sock.SendMysqlPacket(switch_resp, send_seq);
 			continue;
@@ -211,6 +266,13 @@ void MysqlClient::PerformHandshake() {
 					continue;
 				}
 				if (pkt.size() == 2 && pkt[1] == 0x04) {
+					if (sock.IsTlsActive()) {
+						vector<uint8_t> clear_pw(params.password.begin(), params.password.end());
+						clear_pw.push_back(0);
+						uint8_t send_seq = static_cast<uint8_t>(srv_seq + 1);
+						sock.SendMysqlPacket(clear_pw, send_seq);
+						continue;
+					}
 					// Perform full authentication via RSA public key retrieval (non-TLS TCP).
 					vector<uint8_t> req_pubkey {0x02};
 					uint8_t send_seq = static_cast<uint8_t>(srv_seq + 1);
@@ -518,7 +580,7 @@ vector<UpstreamTableMeta> MysqlClient::IntrospectSchema(const string &schema) {
 		if (is_null || text.empty()) {
 			return -1;
 		}
-		return BigIntValue::Get(Value(text).DefaultCastAs(LogicalType::BIGINT));
+		return SafeParseInt64(text, "mysql_info_schema");
 	};
 
 	unordered_map<string, idx_t> table_index;

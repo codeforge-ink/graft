@@ -1,5 +1,6 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
+#include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/logging/log_manager.hpp"
 #include "duckdb/transaction/commit_state.hpp"
 
@@ -1554,7 +1555,11 @@ TableFunction DuckTableEntry::GetScanFunction(ClientContext &context, unique_ptr
 	if (PgOverlayHelpers::IsLivePgOverlay(*this)) {
 		return PgOverlayHelpers::GetScanFunction(*this, bind_data);
 	}
-	bind_data = make_uniq<TableScanBindData>(*this);
+	auto scan_bind = make_uniq<TableScanBindData>(*this);
+	if (catalog.IsDuckCatalog()) {
+		scan_bind->snapshot_catalog_pin = catalog.Cast<DuckCatalog>().TryGetSnapshotOwner();
+	}
+	bind_data = std::move(scan_bind);
 	return TableScanFunction::GetFunction();
 }
 

@@ -1,5 +1,6 @@
 #include "duckdb/branch/pg_wire/pg_client.hpp"
 
+#include "duckdb/branch/branch_types.hpp"
 #include "duckdb/common/crypto/md5.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/random_engine.hpp"
@@ -11,9 +12,11 @@
 
 namespace duckdb {
 
-static constexpr int32_t PG_PROTOCOL_V3 = 196608; // (3 << 16) | 0
-
 namespace {
+
+static constexpr int32_t PG_CLIENT_PROTOCOL_V3 = 196608; // (3 << 16) | 0
+static constexpr int32_t PG_CLIENT_SSL_REQUEST_CODE = 80877103;
+static constexpr uint32_t MAX_SCRAM_ITERATIONS = 1000000;
 
 string BytesToHexLower(const uint8_t *data, idx_t len) {
 	static const char HEX[] = "0123456789abcdef";
@@ -101,6 +104,10 @@ bool PgClient::IsConnected() const {
 	return connected && sock.IsValid();
 }
 
+bool PgClient::IsTlsActive() const {
+	return sock.IsTlsActive();
+}
+
 bool PgClient::IsSocketHealthy() const {
 	return IsConnected() && tx_status == 'I' && !sock.IsIdleReadableOrClosed();
 }
@@ -143,10 +150,59 @@ string PgClient::FormatErrorResponse(const vector<uint8_t> &payload) {
 	return StringUtil::Format("PostgreSQL %s: %s", severity.empty() ? "ERROR" : severity, message);
 }
 
+void PgClient::NegotiateSsl(const string &mode) {
+	if (mode.empty() || mode == "disable") {
+		return;
+	}
+	bool require_ssl = (mode == "require" || mode == "verify-ca" || mode == "verify-full");
+	bool verify_peer = (mode == "verify-ca" || mode == "verify-full");
+	bool verify_hostname = (mode == "verify-full");
+
+	vector<uint8_t> ssl_req;
+	PgWireCodec::WriteInt32(ssl_req, PG_CLIENT_SSL_REQUEST_CODE);
+	sock.SendStartupPacket(ssl_req);
+
+	uint8_t resp_byte = 0;
+	sock.RecvExact(&resp_byte, 1);
+	if (resp_byte == 'S') {
+		sock.StartTls(params.host, verify_peer, verify_hostname);
+		return;
+	}
+	if (resp_byte == 'N') {
+		if (require_ssl) {
+			throw IOException("PostgreSQL server does not support SSL (sslmode=%s)", mode);
+		}
+		return;
+	}
+	throw IOException("Unexpected PostgreSQL SSLRequest response byte: 0x%02x", resp_byte);
+}
+
 void PgClient::Connect() {
 	Close();
+	string mode = StringUtil::Lower(params.sslmode);
+	StringUtil::Trim(mode);
+	if (!mode.empty() && mode != "disable" && mode != "allow" && mode != "prefer" && mode != "require" &&
+	    mode != "verify-ca" && mode != "verify-full") {
+		throw InvalidInputException("Unsupported PostgreSQL sslmode \"%s\"", params.sslmode);
+	}
 	try {
+		if (mode == "allow") {
+			try {
+				sock = PgSocket::Connect(params.host, params.port);
+				PerformHandshake();
+				connected = true;
+				return;
+			} catch (const IOException &) {
+				Close();
+				sock = PgSocket::Connect(params.host, params.port);
+				NegotiateSsl("prefer");
+				PerformHandshake();
+				connected = true;
+				return;
+			}
+		}
 		sock = PgSocket::Connect(params.host, params.port);
+		NegotiateSsl(mode);
 		PerformHandshake();
 		connected = true;
 	} catch (...) {
@@ -195,18 +251,24 @@ void PgClient::HandleScramSha256Auth() {
 
 	string server_nonce;
 	string salt_b64;
-	uint32_t iterations = 4096;
+	uint32_t iterations = 0;
+	bool has_iterations = false;
 	for (auto &part : StringUtil::Split(server_first, ',')) {
 		if (StringUtil::StartsWith(part, "r=")) {
 			server_nonce = part.substr(2);
 		} else if (StringUtil::StartsWith(part, "s=")) {
 			salt_b64 = part.substr(2);
 		} else if (StringUtil::StartsWith(part, "i=")) {
-			iterations = NumericCast<uint32_t>(std::stoul(part.substr(2)));
+			iterations = SafeParseUint32(part.substr(2), "SCRAM iteration count");
+			has_iterations = true;
 		}
 	}
-	if (!StringUtil::StartsWith(server_nonce, client_nonce) || salt_b64.empty()) {
+	if (!StringUtil::StartsWith(server_nonce, client_nonce) || salt_b64.empty() || !has_iterations) {
 		throw IOException("Invalid PostgreSQL SCRAM server-first-message");
+	}
+	if (iterations == 0 || iterations > MAX_SCRAM_ITERATIONS) {
+		throw IOException("PostgreSQL SCRAM iteration count %u out of allowed bounds [1, %u]", iterations,
+		                  MAX_SCRAM_ITERATIONS);
 	}
 
 	auto salt = Base64Decode(salt_b64);
@@ -236,11 +298,54 @@ void PgClient::HandleScramSha256Auth() {
 	vector<uint8_t> final_payload;
 	PgWireCodec::WriteBytes(final_payload, client_final.data(), client_final.size());
 	sock.SendPgMessage('p', final_payload);
+
+	// Expect AuthenticationSASLFinal (type 'R', auth_code 12) and verify server signature v=...
+	const char *server_key_label = "Server Key";
+	uint8_t server_key[32];
+	HmacSha256Raw(salted_pw, 32, reinterpret_cast<const uint8_t *>(server_key_label), 10, server_key);
+	uint8_t expected_server_sig[32];
+	HmacSha256Raw(server_key, 32, reinterpret_cast<const uint8_t *>(auth_message.data()), auth_message.size(),
+	              expected_server_sig);
+
+	auto final_resp = sock.RecvPgMessage();
+	if (final_resp.type == 'E') {
+		throw IOException(FormatErrorResponse(final_resp.payload));
+	}
+	idx_t final_pos = 0;
+	auto final_code = PgWireCodec::ReadInt32(final_resp.payload, final_pos);
+	if (final_resp.type != 'R' || final_code != 12) {
+		throw IOException("Unexpected PostgreSQL SCRAM final response (type=%c, code=%d)", final_resp.type, final_code);
+	}
+	string server_final(reinterpret_cast<const char *>(final_resp.payload.data() + final_pos),
+	                    final_resp.payload.size() - final_pos);
+	string server_sig_b64;
+	for (auto &part : StringUtil::Split(server_final, ',')) {
+		if (StringUtil::StartsWith(part, "e=")) {
+			throw IOException("PostgreSQL SCRAM server error: %s", part.substr(2));
+		}
+		if (StringUtil::StartsWith(part, "v=")) {
+			server_sig_b64 = part.substr(2);
+		}
+	}
+	if (server_sig_b64.empty()) {
+		throw IOException("Missing server signature in PostgreSQL SCRAM server-final-message");
+	}
+	auto server_sig = Base64Decode(server_sig_b64);
+	if (server_sig.size() != 32) {
+		throw IOException("Invalid server signature length in PostgreSQL SCRAM server-final-message");
+	}
+	uint8_t diff = 0;
+	for (idx_t i = 0; i < 32; i++) {
+		diff |= static_cast<uint8_t>(server_sig[i] ^ expected_server_sig[i]);
+	}
+	if (diff != 0) {
+		throw IOException("PostgreSQL SCRAM-SHA-256 server signature verification failed");
+	}
 }
 
 void PgClient::PerformHandshake() {
 	vector<uint8_t> startup;
-	PgWireCodec::WriteInt32(startup, PG_PROTOCOL_V3);
+	PgWireCodec::WriteInt32(startup, PG_CLIENT_PROTOCOL_V3);
 	PgWireCodec::WriteCString(startup, "user");
 	PgWireCodec::WriteCString(startup, params.user);
 	PgWireCodec::WriteCString(startup, "database");
@@ -276,8 +381,7 @@ void PgClient::PerformHandshake() {
 				// AuthenticationSASL
 				HandleScramSha256Auth();
 			} else if (auth_type == 12) {
-				// AuthenticationSASLFinal - wait for AuthenticationOk + ReadyForQuery
-				continue;
+				throw IOException("Unexpected PostgreSQL AuthenticationSASLFinal outside SCRAM exchange");
 			} else {
 				throw IOException("Unsupported PostgreSQL authentication method: %d", auth_type);
 			}
@@ -410,7 +514,7 @@ vector<PgTableMeta> PgClient::IntrospectSchema(const string &pg_schema) {
 		}
 		PgTableColumnMeta col;
 		col.name = row.values[1];
-		col.type_oid = static_cast<uint32_t>(std::stoul(row.values[2]));
+		col.type_oid = SafeParseUint32(row.values[2], "pg_attribute.atttypid");
 		col.duck_type = PgWireCodec::PgOidToDuckType(col.type_oid);
 		col.nullable = (row.values[3] == "t" || row.values[3] == "true" || row.values[3] == "1");
 		tables[it->second].columns.push_back(std::move(col));

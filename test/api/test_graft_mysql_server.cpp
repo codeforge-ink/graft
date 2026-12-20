@@ -636,3 +636,164 @@ TEST_CASE("Graft MySQL Wire Server: security, prepared metadata, SEND_LONG_DATA,
 	TestDeleteFile(db_path);
 	TestDeleteFile(db_path + ".wal");
 }
+
+namespace {
+
+static vector<uint8_t> ExtractMysqlGreetingScramble(const vector<uint8_t> &greeting) {
+	idx_t pos = 0;
+	REQUIRE(MysqlWireCodec::ReadUInt8(greeting, pos) == 0x0A);
+	(void)MysqlWireCodec::ReadNulString(greeting, pos); // server_version
+	(void)MysqlWireCodec::ReadUInt32LE(greeting, pos);  // conn_id
+	string part1 = MysqlWireCodec::ReadBytesAsString(greeting, pos, 8);
+	(void)MysqlWireCodec::ReadUInt8(greeting, pos);    // filler
+	(void)MysqlWireCodec::ReadUInt16LE(greeting, pos); // cap_low
+	(void)MysqlWireCodec::ReadUInt8(greeting, pos);    // charset
+	(void)MysqlWireCodec::ReadUInt16LE(greeting, pos); // status
+	(void)MysqlWireCodec::ReadUInt16LE(greeting, pos); // cap_high
+	(void)MysqlWireCodec::ReadUInt8(greeting, pos);    // auth_data_len
+	pos += 10;                                         // reserved
+	string part2 = MysqlWireCodec::ReadBytesAsString(greeting, pos, 12);
+	vector<uint8_t> scramble(part1.begin(), part1.end());
+	scramble.insert(scramble.end(), part2.begin(), part2.end());
+	return scramble;
+}
+
+static vector<uint8_t> SendRawMysqlAuth(MysqlSocket &sock, uint8_t srv_seq, const vector<uint8_t> &auth_resp) {
+	uint32_t cli_caps = MysqlCap::LONG_PASSWORD | MysqlCap::LONG_FLAG | MysqlCap::PROTOCOL_41 | MysqlCap::TRANSACTIONS |
+	                    MysqlCap::SECURE_CONNECTION | MysqlCap::PLUGIN_AUTH | MysqlCap::CONNECT_WITH_DB |
+	                    MysqlCap::DEPRECATE_EOF;
+	vector<uint8_t> resp;
+	MysqlWireCodec::WriteUInt32LE(resp, cli_caps);
+	MysqlWireCodec::WriteUInt32LE(resp, 0x01000000);
+	MysqlWireCodec::WriteUInt8(resp, static_cast<uint8_t>(MysqlCharset::UTF8MB4_GENERAL_CI));
+	for (idx_t i = 0; i < 23; i++) {
+		resp.push_back(0);
+	}
+	MysqlWireCodec::WriteNulString(resp, "root");
+	MysqlWireCodec::WriteUInt8(resp, NumericCast<uint8_t>(auth_resp.size()));
+	if (!auth_resp.empty()) {
+		MysqlWireCodec::WriteBytes(resp, auth_resp.data(), auth_resp.size());
+	}
+	MysqlWireCodec::WriteNulString(resp, "demo");
+	MysqlWireCodec::WriteNulString(resp, "mysql_native_password");
+
+	uint8_t send_seq = static_cast<uint8_t>(srv_seq + 1);
+	sock.SendMysqlPacket(resp, send_seq);
+	uint8_t reply_seq = 0;
+	return sock.RecvMysqlPacket(reply_seq);
+}
+
+} // namespace
+
+TEST_CASE("Graft MySQL Wire Server: auth_token enforcement (1045) and RecvMysqlPacket oversized packet rejection",
+          "[graft_mysql_server]") {
+	// 1. RecvMysqlPacket oversized multi-packet rejection (> 64 MiB).
+	{
+		MysqlSocket::EnsureNetworkInitialized();
+		uint16_t cap_port = 0;
+		intptr_t lfd = TcpSocket::Listen("127.0.0.1", 0, cap_port);
+		REQUIRE(cap_port > 0);
+		std::thread sender([lfd]() {
+			auto peer = TcpSocket::Accept(lfd);
+			if (!peer.IsValid()) {
+				return;
+			}
+			try {
+				static constexpr idx_t FRAME_MAX = MysqlSocket::MAX_PACKET_PAYLOAD; // 0xFFFFFF (~16 MiB)
+				vector<uint8_t> chunk(1024 * 1024, 0x41);
+				for (uint8_t seq = 0; seq < 4; seq++) {
+					uint8_t hdr[4] = {0xFF, 0xFF, 0xFF, seq};
+					peer.SendAll(hdr, sizeof(hdr));
+					idx_t rem = FRAME_MAX;
+					while (rem > 0) {
+						idx_t to_send = MinValue<idx_t>(rem, chunk.size());
+						peer.SendAll(chunk.data(), to_send);
+						rem -= to_send;
+					}
+				}
+				// 5th frame pushes total past 64 MiB -> receiver must reject on header before allocating.
+				uint8_t hdr5[4] = {0x10, 0x00, 0x00, 4};
+				peer.SendAll(hdr5, sizeof(hdr5));
+			} catch (...) {
+			}
+			peer.Shutdown();
+		});
+		MysqlSocket cli = MysqlSocket::Connect("127.0.0.1", cap_port);
+		uint8_t out_seq = 0;
+		REQUIRE_THROWS_AS(cli.RecvMysqlPacket(out_seq), IOException);
+		cli.Close();
+		sender.join();
+		TcpSocket::CloseFd(lfd);
+	}
+
+	string db_path = TestCreatePath("test_graft_mysql_server_auth.db");
+	TestDeleteFile(db_path);
+	TestDeleteFile(db_path + ".wal");
+
+	{
+		DuckDB db(db_path);
+		Connection init_con(db);
+		REQUIRE_NO_FAIL(*init_con.Query("CREATE TABLE items (id INTEGER PRIMARY KEY, name VARCHAR);"));
+		REQUIRE_NO_FAIL(*init_con.Query("INSERT INTO items VALUES (1, 'tea');"));
+		REQUIRE_NO_FAIL(*init_con.Query("COMMIT BRANCH 'seed mysql auth';"));
+
+		GraftServerConfig cfg;
+		cfg.listen_host = "127.0.0.1";
+		cfg.listen_port = 0;
+		cfg.default_branch = "main";
+		cfg.auth_token = "mysql-secret-token";
+
+		GraftMysqlWireServer server(db, cfg);
+		uint16_t port = server.Start();
+		REQUIRE(port > 0);
+
+		// 2a. Wrong password scramble -> ERR 1045.
+		{
+			MysqlSocket sock = MysqlSocket::Connect("127.0.0.1", port);
+			uint8_t srv_seq = 0;
+			auto greeting = sock.RecvMysqlPacket(srv_seq);
+			auto scramble = ExtractMysqlGreetingScramble(greeting);
+			auto bad_resp = MysqlAuthCrypto::ComputeNativePasswordResponse("wrong-pass", scramble);
+			auto reply = SendRawMysqlAuth(sock, srv_seq, bad_resp);
+			REQUIRE(ParseErrCode(reply) == 1045);
+		}
+
+		// 2b. Empty password -> ERR 1045.
+		{
+			MysqlSocket sock = MysqlSocket::Connect("127.0.0.1", port);
+			uint8_t srv_seq = 0;
+			(void)sock.RecvMysqlPacket(srv_seq);
+			auto reply = SendRawMysqlAuth(sock, srv_seq, {});
+			REQUIRE(ParseErrCode(reply) == 1045);
+		}
+
+		// 2c. Valid mysql_native_password scramble -> OK (0x00), and MysqlClient query succeeds.
+		{
+			MysqlSocket sock = MysqlSocket::Connect("127.0.0.1", port);
+			uint8_t srv_seq = 0;
+			auto greeting = sock.RecvMysqlPacket(srv_seq);
+			auto scramble = ExtractMysqlGreetingScramble(greeting);
+			auto ok_resp = MysqlAuthCrypto::ComputeNativePasswordResponse("mysql-secret-token", scramble);
+			auto reply = SendRawMysqlAuth(sock, srv_seq, ok_resp);
+			REQUIRE(!reply.empty());
+			REQUIRE(reply[0] == 0x00);
+			uint8_t qseq = 0;
+			sock.SendMysqlPacket({MysqlCmd::QUIT}, qseq);
+		}
+		{
+			auto params = UpstreamConnectionParams::Parse(
+			    StringUtil::Format("mysql://root:mysql-secret-token@127.0.0.1:%u/demo", port));
+			MysqlClient client(params);
+			client.Connect();
+			auto res = client.Query("SELECT name FROM items WHERE id = 1;");
+			REQUIRE(res.rows.size() == 1);
+			REQUIRE(res.rows[0].values[0] == "tea");
+			client.Close();
+		}
+
+		server.Stop();
+	}
+
+	TestDeleteFile(db_path);
+	TestDeleteFile(db_path + ".wal");
+}

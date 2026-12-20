@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / PGBranch
+//                         DuckDB
 //
 // duckdb/branch/branch_functions.hpp
 //

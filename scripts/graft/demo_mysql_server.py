@@ -268,7 +268,9 @@ class DemoMysqlServer:
         self.sock: Optional[socket.socket] = None
         self.conn_id = 0
 
-    def _list_tables_and_columns(self, db: sqlite3.Connection) -> Tuple[List[List[Optional[bytes]]], List[List[Optional[bytes]]], Dict[str, Dict[str, int]]]:
+    def _list_tables_and_columns(
+        self, db: sqlite3.Connection
+    ) -> Tuple[List[List[Optional[bytes]]], List[List[Optional[bytes]]], Dict[str, Dict[str, int]]]:
         cur = db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
         tables = [r[0] for r in cur.fetchall()]
         col_rows: List[List[Optional[bytes]]] = []
@@ -467,7 +469,8 @@ class DemoMysqlServer:
         self.sock.listen(32)
         self.running = True
         print(
-            f"Demo MySQL 8.0 server listening on mysql://{DEFAULT_USER}:{self.password}@{self.host}:{self.port}/{self.schema} "
+            f"Demo MySQL 8.0 server listening on "
+            f"mysql://{DEFAULT_USER}:{self.password}@{self.host}:{self.port}/{self.schema} "
             f"(backed by {self.db_path})",
             flush=True,
         )

@@ -365,3 +365,12 @@ generated_extension_loader_package_build.cpp
 
 # clangd tidy/format cache
 .cache
+
+# Graft local stores, credentials, and demo artifacts
+*.graft
+*.graft.wal
+*.graft_creds
+demo_iceberg/
+demo_mysql/
+.local_pg/
+

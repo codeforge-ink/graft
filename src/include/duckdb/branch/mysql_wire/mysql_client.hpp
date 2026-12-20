@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/mysql_wire/mysql_client.hpp
 //
@@ -22,6 +22,7 @@ public:
 
 	void Connect() override;
 	bool IsConnected() const override;
+	bool IsTlsActive() const;
 	bool IsSocketHealthy() const override;
 	void Close() override;
 	const UpstreamDialect &Dialect() const override;
@@ -50,7 +51,7 @@ private:
 	void PerformHandshake();
 	void DrainRemainingResults(uint8_t &srv_seq, uint16_t status_flags);
 	static vector<uint8_t> ComputePluginAuthResponse(const string &plugin, const string &password,
-	                                                 const vector<uint8_t> &scramble);
+	                                                 const vector<uint8_t> &scramble, bool tls_active);
 
 private:
 	UpstreamConnectionParams params;

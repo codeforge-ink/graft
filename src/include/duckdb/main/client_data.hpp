@@ -59,6 +59,11 @@ public:
 	//! DEPRECATED: Now, queries are written to the generic log.
 	unique_ptr<BufferedFileWriter> log_query_writer;
 
+	//! Pinned branch name for this session (empty = follow global active branch).
+	string session_branch;
+	//! Whether Graft sandbox mode is active for this session.
+	bool graft_sandbox_mode = false;
+
 public:
 	DUCKDB_API static ClientData &Get(ClientContext &context);
 	DUCKDB_API static const ClientData &Get(const ClientContext &context);

@@ -57,6 +57,7 @@ static const char *const PEG_RULE_NAMES[] = {
     "AttachOptions",
     "BranchStatement",
     "BranchNameRef",
+    "BranchUnquotedName",
     "BranchFromClause",
     "MountSchemaClause",
     "MergeBranchStrategyClause",

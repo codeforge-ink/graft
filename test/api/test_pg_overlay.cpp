@@ -73,17 +73,11 @@ public:
 		if (!running.exchange(false)) {
 			return;
 		}
-		if (listen_fd != -1) {
-#ifdef _WIN32
-			closesocket(static_cast<SOCKET>(listen_fd));
-#else
-			close(static_cast<int>(listen_fd));
-#endif
-			listen_fd = -1;
-		}
+		TcpSocket::ShutdownFd(listen_fd);
 		if (server_thread.joinable()) {
 			server_thread.join();
 		}
+		TcpSocket::CloseFd(listen_fd);
 	}
 
 	idx_t GetWriteQueryCount() const {
@@ -237,6 +231,7 @@ private:
 	}
 
 	void HandleClient(PgSocket client) {
+		client.SetCancelFlag(&running);
 		try {
 			// Read StartupMessage (4-byte length + payload)
 			uint8_t len_buf[4];
@@ -281,20 +276,12 @@ private:
 	}
 
 	void ServeLoop() {
-		while (running) {
-#ifdef _WIN32
-			SOCKET c = accept(static_cast<SOCKET>(listen_fd), nullptr, nullptr);
-			if (c == INVALID_SOCKET) {
+		while (running.load()) {
+			auto sock = TcpSocket::Accept(listen_fd, running, 50);
+			if (!sock.IsValid()) {
 				break;
 			}
-			HandleClient(PgSocket(static_cast<intptr_t>(c)));
-#else
-			int c = accept(static_cast<int>(listen_fd), nullptr, nullptr);
-			if (c < 0) {
-				break;
-			}
-			HandleClient(PgSocket(static_cast<intptr_t>(c)));
-#endif
+			HandleClient(PgSocket(std::move(sock)));
 		}
 	}
 

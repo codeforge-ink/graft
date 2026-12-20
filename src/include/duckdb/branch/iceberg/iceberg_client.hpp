@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / Graft
+//                         DuckDB
 //
 // duckdb/branch/iceberg/iceberg_client.hpp
 //
@@ -47,6 +47,8 @@ struct IcebergUri {
 	string ref;
 	//! Optional user-declared logical primary key columns (?key=col1,col2).
 	vector<string> key_columns;
+	//! Optional TLS verification mode (?sslmode=disable|require|verify-ca|verify-full).
+	string sslmode;
 
 	static bool IsIcebergScheme(const string &conn_str);
 	static IcebergUri Parse(const string &conn_str);
@@ -129,7 +131,8 @@ public:
 	explicit IcebergCatalogClient(const IcebergUri &uri);
 
 	//! Discovers and loads metadata for all matching tables (single table, local warehouse, or REST namespace).
-	vector<IcebergLoadedTable> IntrospectTables(const string &schema_override = "", const string &table_filter = "");
+	vector<IcebergLoadedTable> IntrospectTables(const string &schema_override = "", const string &table_filter = "",
+	                                            optional_ptr<ClientContext> context = nullptr);
 
 	//! Loads current metadata for a specific table (or pinned local metadata_location if provided).
 	//! When context != nullptr, local metadata files are cached in ObjectCache (validated by size + mtime).
@@ -138,13 +141,14 @@ public:
 	                             optional_ptr<ClientContext> context = nullptr);
 
 	//! Commits a new snapshot / evolved schema atomically via local OCC or Iceberg REST Catalog API.
-	IcebergCommitResult CommitChanges(const IcebergCommitRequest &req);
+	IcebergCommitResult CommitChanges(const IcebergCommitRequest &req, optional_ptr<ClientContext> context = nullptr);
 
 	//! Helper to initialize a new valid local Iceberg v2 table (with optional initial rows) on disk.
 	static IcebergLoadedTable CreateLocalTable(const string &table_dir, const IcebergSchema &schema,
 	                                           const vector<unordered_map<string, Value>> &initial_rows = {},
 	                                           const IcebergPartitionSpec &partition_spec = IcebergPartitionSpec(),
-	                                           int32_t format_version = 2);
+	                                           int32_t format_version = 2,
+	                                           optional_ptr<ClientContext> context = nullptr);
 
 private:
 	IcebergUri uri;
@@ -157,7 +161,7 @@ private:
 	string RestGet(const string &path) const;
 	string RestPost(const string &path, const string &body, const string &content_type, int &out_status) const;
 
-	static string FindLatestLocalMetadataFile(const string &table_dir);
+	static string FindLatestLocalMetadataFile(const string &table_dir, optional_ptr<ClientContext> context = nullptr);
 	static int64_t ExtractMetadataVersion(const string &filename);
 };
 
@@ -186,7 +190,8 @@ struct IcebergScanEngine {
 	                                   optional_ptr<TableFilterSet> filters, IcebergSnapshotScanResult &out_result,
 	                                   optional_ptr<IcebergScanStats> out_stats = nullptr);
 
-	//! Returns the global last scan stats (for diagnostics & pruning verification in unit tests).
+	//! Returns the last scan stats for the given ClientContext (or global fallback).
+	static IcebergScanStats GetLastScanStats(ClientContext &context);
 	static IcebergScanStats GetLastScanStats();
 
 	//! Returns Iceberg ObjectCache hit/miss & merged Parquet batch counters.

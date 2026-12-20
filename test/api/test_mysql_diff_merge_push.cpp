@@ -52,10 +52,11 @@ public:
 		if (!running.exchange(false)) {
 			return;
 		}
-		TcpSocket::CloseFd(listen_fd);
+		TcpSocket::ShutdownFd(listen_fd);
 		if (server_thread.joinable()) {
 			server_thread.join();
 		}
+		TcpSocket::CloseFd(listen_fd);
 	}
 
 	idx_t GetQueryCount() const {
@@ -297,6 +298,7 @@ private:
 	}
 
 	void HandleClient(MysqlSocket client) {
+		client.SetCancelFlag(&running);
 		try {
 			// HandshakeV10
 			uint32_t caps = MysqlCap::LONG_PASSWORD | MysqlCap::LONG_FLAG | MysqlCap::CONNECT_WITH_DB |
@@ -353,7 +355,7 @@ private:
 
 	void ServeLoop() {
 		while (running.load()) {
-			auto sock = TcpSocket::Accept(listen_fd);
+			auto sock = TcpSocket::Accept(listen_fd, running, 50);
 			if (!sock.IsValid()) {
 				break;
 			}

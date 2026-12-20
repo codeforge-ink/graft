@@ -265,6 +265,8 @@ void MysqlSocket::SendMysqlPacket(const vector<uint8_t> &payload, uint8_t &seq_i
 }
 
 bool MysqlSocket::TryRecvMysqlPacket(vector<uint8_t> &out_payload, uint8_t &out_seq_id) {
+	static constexpr idx_t MAX_MYSQL_PACKET_BYTES = 64ULL * 1024ULL * 1024ULL;
+	idx_t max_allowed = MinValue<idx_t>(MAX_REASSEMBLED_PACKET_BYTES, MAX_MYSQL_PACKET_BYTES);
 	out_payload.clear();
 	bool first = true;
 	while (true) {
@@ -281,9 +283,8 @@ bool MysqlSocket::TryRecvMysqlPacket(vector<uint8_t> &out_payload, uint8_t &out_
 		out_seq_id = header[3];
 		if (chunk_len > 0) {
 			idx_t old_size = out_payload.size();
-			if (old_size > MAX_REASSEMBLED_PACKET_BYTES || chunk_len > MAX_REASSEMBLED_PACKET_BYTES - old_size) {
-				throw IOException("MySQL reassembled packet exceeds maximum size (%llu bytes)",
-				                  MAX_REASSEMBLED_PACKET_BYTES);
+			if (old_size > max_allowed || chunk_len > max_allowed - old_size) {
+				throw IOException("MySQL reassembled packet exceeds maximum size (%llu bytes)", max_allowed);
 			}
 			out_payload.resize(old_size + chunk_len);
 			RecvExact(out_payload.data() + old_size, chunk_len);

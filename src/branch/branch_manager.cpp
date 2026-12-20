@@ -9,6 +9,8 @@
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/storage/checkpoint_manager.hpp"
@@ -36,10 +38,23 @@ static void ValidateBranchName(const string &name) {
 	if (name.size() > 128) {
 		throw InvalidInputException("Branch name \"%s\" exceeds maximum length of 128 characters", name);
 	}
-	for (auto c : name) {
-		if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-			throw InvalidInputException("Branch name \"%s\" cannot contain whitespace", name);
+	bool all_digits = true;
+	for (unsigned char c : name) {
+		if (c <= 0x1F || c == 0x7F || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f') {
+			throw InvalidInputException("Branch name \"%s\" cannot contain whitespace or control characters", name);
 		}
+		if (c == '\'' || c == '"' || c == '`' || c == ';') {
+			throw InvalidInputException("Branch name \"%s\" cannot contain quotes or semicolons", name);
+		}
+		if (c < '0' || c > '9') {
+			all_digits = false;
+		}
+	}
+	if (StringUtil::CIEquals(name, "HEAD")) {
+		throw InvalidInputException("Branch name \"%s\" is reserved", name);
+	}
+	if (all_digits) {
+		throw InvalidInputException("Branch name \"%s\" cannot be purely numeric", name);
 	}
 }
 
@@ -47,7 +62,7 @@ static void EnsureNoActiveTransactionOnDB(ClientContext &context, AttachedDataba
 	if (!context.transaction.IsAutoCommit()) {
 		throw TransactionException("Cannot %s inside an explicit transaction", op_name);
 	}
-	auto current = Transaction::TryGet(context, db);
+	auto current = context.transaction.HasActiveTransaction() ? Transaction::TryGet(context, db) : nullptr;
 	if (current) {
 		auto &duck_tx = current->Cast<DuckTransaction>();
 		if (duck_tx.ChangesMade()) {
@@ -55,9 +70,27 @@ static void EnsureNoActiveTransactionOnDB(ClientContext &context, AttachedDataba
 			                           op_name, db.GetName());
 		}
 	}
+	auto connections = db.GetDatabase().GetConnectionManager().GetConnectionList();
+	for (auto &other_ctx : connections) {
+		if (!other_ctx || other_ctx.get() == &context) {
+			continue;
+		}
+		if (!other_ctx->transaction.IsAutoCommit() ||
+		    (other_ctx->transaction.HasActiveTransaction() && Transaction::TryGet(*other_ctx, db) != nullptr)) {
+			throw TransactionException(
+			    "Cannot %s: another session has an active or uncommitted transaction on database \"%s\"", op_name,
+			    db.GetName());
+		}
+	}
+	if (DuckTransactionManager::Get(db).HasActiveTransactions(&context)) {
+		throw TransactionException(
+		    "Cannot %s: another session has an active or uncommitted transaction on database \"%s\"", op_name,
+		    db.GetName());
+	}
 }
 
-BranchManager::BranchManager(SingleFileStorageManager &storage_manager_p) : storage_manager(storage_manager_p) {
+BranchManager::BranchManager(SingleFileStorageManager &storage_manager_p)
+    : storage_manager(storage_manager_p), snapshot_catalog_cache(MAX_SNAPSHOT_CACHE_ENTRIES) {
 }
 
 BranchManager::~BranchManager() {
@@ -112,6 +145,11 @@ void BranchManager::LoadFromStorage(QueryContext context) {
 }
 
 void BranchManager::InitializeBranching(ClientContext &context) {
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
+}
+
+void BranchManager::InitializeBranchingLocked(ClientContext &context) {
 	if (storage_manager.InMemory()) {
 		throw InvalidInputException("Branching requires a persistent database file (in-memory DB is not supported)");
 	}
@@ -177,7 +215,7 @@ void BranchManager::PersistSuperblockLocked(QueryContext context, MetaBlockPoint
 	header.meta_block = catalog_meta_block.block_pointer;
 	header.block_alloc_size = block_manager.GetBlockAllocSize();
 	header.vector_size = STANDARD_VECTOR_SIZE;
-	header.branch_magic = DatabaseHeader::BRANCH_MAGIC;
+	header.branch_magic = DatabaseHeader::GRAFT_BRANCH_MAGIC;
 	header.branch_root_meta_block = sb_root.block_pointer;
 
 	block_manager.SetBranchRootMetaBlock(sb_root.block_pointer);
@@ -232,7 +270,7 @@ void BranchManager::OnCheckpointWriteHeader(QueryContext context, DatabaseHeader
 	superblock.Write(sb_writer);
 	sb_writer.Flush();
 
-	header.branch_magic = DatabaseHeader::BRANCH_MAGIC;
+	header.branch_magic = DatabaseHeader::GRAFT_BRANCH_MAGIC;
 	header.branch_root_meta_block = sb_root.block_pointer;
 	block_manager.SetBranchRootMetaBlock(sb_root.block_pointer);
 }
@@ -260,7 +298,8 @@ void BranchManager::CheckpointCurrentBranchLocked(ClientContext &context, const 
 
 CommitEntry BranchManager::CommitMerge(ClientContext &context, const string &message,
                                        branch_commit_id_t second_parent_id, const string &author) {
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "commit merge");
 
@@ -281,7 +320,8 @@ CommitEntry BranchManager::CommitMerge(ClientContext &context, const string &mes
 }
 
 CommitEntry BranchManager::CommitBranch(ClientContext &context, const string &message, const string &author) {
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "commit branch");
 
@@ -296,7 +336,8 @@ CommitEntry BranchManager::CommitBranch(ClientContext &context, const string &me
 
 BranchRef BranchManager::CreateBranch(ClientContext &context, const string &new_branch, const string &from_ref) {
 	ValidateBranchName(new_branch);
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "create branch");
@@ -350,7 +391,7 @@ void BranchManager::ReloadActiveBranchCatalogLocked(ClientContext &context, cons
 	auto &block_manager = GetSingleFileBlockManager();
 
 	// Release existing tables & cached snapshots before replacing the active catalog.
-	snapshot_catalog_cache.clear();
+	snapshot_catalog_cache.Clear();
 	storage_manager.Destroy();
 	db.ResetCatalogForBranch();
 	block_manager.SetMetaBlock(target_commit.catalog_meta_block.block_pointer);
@@ -360,7 +401,8 @@ void BranchManager::ReloadActiveBranchCatalogLocked(ClientContext &context, cons
 }
 
 BranchRef BranchManager::SwitchBranch(ClientContext &context, const string &target_branch) {
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "switch branch");
 
@@ -386,7 +428,8 @@ BranchRef BranchManager::SwitchBranch(ClientContext &context, const string &targ
 }
 
 void BranchManager::DropBranch(ClientContext &context, const string &branch_name) {
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "drop branch");
 
@@ -410,7 +453,8 @@ void BranchManager::DropBranch(ClientContext &context, const string &branch_name
 
 BranchRef BranchManager::ResetBranch(ClientContext &context, const string &branch_name,
                                      branch_commit_id_t target_commit_id) {
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "reset branch");
 
@@ -530,6 +574,22 @@ bool BranchManager::TryResolveRef(const string &ref_name, branch_commit_id_t &ou
 	return false;
 }
 
+bool BranchManager::TryResolveRef(ClientContext &context, const string &ref_name,
+                                  branch_commit_id_t &out_commit_id) const {
+	if (StringUtil::CIEquals(ref_name, "HEAD") && context.client_data && !context.client_data->session_branch.empty()) {
+		lock_guard<mutex> guard(branch_lock);
+		if (!branched) {
+			return false;
+		}
+		auto pin_it = superblock.branches.find(context.client_data->session_branch);
+		if (pin_it != superblock.branches.end()) {
+			out_commit_id = pin_it->second.head_commit_id;
+			return true;
+		}
+	}
+	return TryResolveRef(ref_name, out_commit_id);
+}
+
 branch_commit_id_t BranchManager::FindLCA(branch_commit_id_t commit_a, branch_commit_id_t commit_b) const {
 	lock_guard<mutex> guard(branch_lock);
 	if (!branched || commit_a == INVALID_BRANCH_COMMIT_ID || commit_b == INVALID_BRANCH_COMMIT_ID) {
@@ -601,9 +661,9 @@ shared_ptr<DuckCatalog> BranchManager::GetSnapshotCatalog(branch_commit_id_t com
 }
 
 shared_ptr<DuckCatalog> BranchManager::GetOrLoadSnapshotCatalogLocked(branch_commit_id_t commit_id) {
-	auto cached = snapshot_catalog_cache.find(commit_id);
-	if (cached != snapshot_catalog_cache.end()) {
-		return cached->second;
+	auto cached = snapshot_catalog_cache.Get(commit_id);
+	if (cached) {
+		return cached;
 	}
 	auto cit = superblock.commits.find(commit_id);
 	if (cit == superblock.commits.end()) {
@@ -611,12 +671,25 @@ shared_ptr<DuckCatalog> BranchManager::GetOrLoadSnapshotCatalogLocked(branch_com
 	}
 
 	auto snapshot_catalog = make_shared_ptr<DuckCatalog>(storage_manager.GetAttached());
+	snapshot_catalog->SetSnapshotOwner(snapshot_catalog);
 	snapshot_catalog->Initialize(false);
 	SingleFileCheckpointReader reader(storage_manager, *snapshot_catalog);
 	reader.LoadFromMetaBlock(cit->second.catalog_meta_block);
 
-	snapshot_catalog_cache[commit_id] = snapshot_catalog;
+	snapshot_catalog_cache.Put(commit_id, snapshot_catalog);
 	return snapshot_catalog;
+}
+
+shared_ptr<DuckCatalog> BranchManager::ResolveBranchCatalog(const string &branch_name) {
+	lock_guard<mutex> guard(branch_lock);
+	if (!branched) {
+		throw BinderException("Database is not initialized for branching");
+	}
+	auto it = superblock.branches.find(branch_name);
+	if (it == superblock.branches.end()) {
+		throw BinderException("Branch \"%s\" does not exist", branch_name);
+	}
+	return GetOrLoadSnapshotCatalogLocked(it->second.head_commit_id);
 }
 
 shared_ptr<DuckCatalog> BranchManager::ResolveAtClauseCatalog(const BoundAtClause &at_clause) {
@@ -721,7 +794,7 @@ void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unor
 					auto splits = StringUtil::Split(overflow_blocks, ", ");
 					for (auto &split : splits) {
 						if (!split.empty()) {
-							live_blocks.insert(std::stoll(split));
+							live_blocks.insert(SafeParseInt64(split, "overflow block id"));
 						}
 					}
 				}
@@ -754,7 +827,8 @@ void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unor
 }
 
 BranchGCStats BranchManager::GarbageCollect(ClientContext &context, bool prune_unreachable_commits) {
-	InitializeBranching(context);
+	lock_guard<mutex> op_guard(branch_op_lock);
+	InitializeBranchingLocked(context);
 	auto &db = storage_manager.GetAttached();
 	EnsureNoActiveTransactionOnDB(context, db, "garbage collect branches");
 
@@ -806,7 +880,7 @@ BranchGCStats BranchManager::GarbageCollect(ClientContext &context, bool prune_u
 	stats.reachable_commits = reachable_commits.size();
 
 	// Evict cached read-only snapshot catalogs so evicted blocks can be reclaimed safely.
-	snapshot_catalog_cache.clear();
+	snapshot_catalog_cache.Clear();
 
 	// 2. Mark all blocks reachable from every retained commit + current superblock.
 	unordered_set<block_id_t> live_blocks;
@@ -839,7 +913,7 @@ BranchGCStats BranchManager::GarbageCollect(ClientContext &context, bool prune_u
 
 void BranchManager::ClearSnapshotCache() {
 	lock_guard<mutex> guard(branch_lock);
-	snapshot_catalog_cache.clear();
+	snapshot_catalog_cache.Clear();
 }
 
 } // namespace duckdb

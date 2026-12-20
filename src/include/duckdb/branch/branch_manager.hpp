@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / PGBranch
+//                         DuckDB
 //
 // duckdb/branch/branch_manager.hpp
 //
@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/branch/branch_types.hpp"
+#include "duckdb/common/lru_cache.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_ptr.hpp"
 #include "duckdb/common/query_context.hpp"
@@ -59,8 +60,12 @@ public:
 	vector<CommitEntry> GetCommitLog(const string &branch_name = "") const;
 	bool TryGetCommit(branch_commit_id_t commit_id, CommitEntry &out_commit) const;
 	bool TryResolveRef(const string &ref_name, branch_commit_id_t &out_commit_id) const;
+	bool TryResolveRef(ClientContext &context, const string &ref_name, branch_commit_id_t &out_commit_id) const;
 	branch_commit_id_t FindLCA(branch_commit_id_t commit_a, branch_commit_id_t commit_b) const;
 	shared_ptr<DuckCatalog> GetSnapshotCatalog(branch_commit_id_t commit_id);
+
+	//! Resolves a branch name to a cached read-only snapshot DuckCatalog.
+	shared_ptr<DuckCatalog> ResolveBranchCatalog(const string &branch_name);
 
 	//! Resolves AT (BRANCH => '...') or AT (COMMIT => id) to a cached read-only snapshot DuckCatalog.
 	shared_ptr<DuckCatalog> ResolveAtClauseCatalog(const BoundAtClause &at_clause);
@@ -72,7 +77,10 @@ public:
 	void ClearSnapshotCache();
 
 private:
+	static constexpr idx_t MAX_SNAPSHOT_CACHE_ENTRIES = 32;
+
 	SingleFileBlockManager &GetSingleFileBlockManager() const;
+	void InitializeBranchingLocked(ClientContext &context);
 	void PersistSuperblockLocked(QueryContext context, MetaBlockPointer catalog_meta_block);
 	void CheckpointCurrentBranchLocked(ClientContext &context, const string &message, const string &author);
 	void ReloadActiveBranchCatalogLocked(ClientContext &context, const CommitEntry &target_commit);
@@ -82,6 +90,7 @@ private:
 
 private:
 	SingleFileStorageManager &storage_manager;
+	mutable mutex branch_op_lock;
 	mutable mutex branch_lock;
 	bool branched = false;
 	BranchSuperblock superblock;
@@ -93,8 +102,8 @@ private:
 	vector<branch_commit_id_t> pending_extra_parents;
 	bool has_pending_commit_meta = false;
 
-	//! Cached read-only snapshot catalogs keyed by commit_id for AT (BRANCH/COMMIT => ...) queries.
-	unordered_map<branch_commit_id_t, shared_ptr<DuckCatalog>> snapshot_catalog_cache;
+	//! Bounded LRU cache of read-only snapshot catalogs keyed by commit_id.
+	SharedLruCache<branch_commit_id_t, DuckCatalog> snapshot_catalog_cache;
 };
 
 } // namespace duckdb

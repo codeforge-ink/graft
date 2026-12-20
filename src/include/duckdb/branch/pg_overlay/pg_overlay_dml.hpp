@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / PGBranch
+//                         DuckDB
 //
 // duckdb/branch/pg_overlay/pg_overlay_dml.hpp
 //
@@ -16,7 +16,7 @@ namespace duckdb {
 
 class DuckTableEntry;
 
-//! Intercepts INSERT INTO <pg_overlay_table> and writes rows into __pgbranch.__delta_<T>.
+//! Intercepts INSERT INTO <pg_overlay_table> and writes rows into __graft.__delta_<T>.
 class PhysicalPgOverlayInsert : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::INSERT;
@@ -40,11 +40,13 @@ public:
 
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override;
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override;
 };
 
-//! Intercepts DELETE FROM <pg_overlay_table> and writes tombstone records into __pgbranch.__delta_<T>.
+//! Intercepts DELETE FROM <pg_overlay_table> and writes tombstone records into __graft.__delta_<T>.
 class PhysicalPgOverlayDelete : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::DELETE_OPERATOR;
@@ -69,11 +71,13 @@ public:
 
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override;
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override;
 };
 
-//! Intercepts UPDATE <pg_overlay_table> SET ... and writes updated delta records into __pgbranch.__delta_<T>.
+//! Intercepts UPDATE <pg_overlay_table> SET ... and writes updated delta records into __graft.__delta_<T>.
 class PhysicalPgOverlayUpdate : public PhysicalOperator {
 public:
 	static constexpr const PhysicalOperatorType TYPE = PhysicalOperatorType::UPDATE;
@@ -101,6 +105,8 @@ public:
 
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
 	SinkResultType Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const override;
+	SinkFinalizeType Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
+	                          OperatorSinkFinalizeInput &input) const override;
 	SourceResultType GetDataInternal(ExecutionContext &context, DataChunk &chunk,
 	                                 OperatorSourceInput &input) const override;
 };

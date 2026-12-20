@@ -1,5 +1,6 @@
 #include "duckdb/branch/iceberg/iceberg_metadata.hpp"
 
+#include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/avro_ocf.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_open_flags.hpp"
@@ -78,15 +79,27 @@ string CanonicalizeIcebergMetaPathKey(const string &path) {
 	return s;
 }
 
-bool TryStatLocalIcebergFile(const string &path, int64_t &out_size, timestamp_t &out_mtime) {
-	auto fs = FileSystem::CreateLocal();
-	auto meta = fs->GetStatsIfExists(OpenFileInfo(path));
-	if (!meta || meta->file_size < 0) {
+bool TryStatIcebergFile(const string &path, int64_t &out_size, timestamp_t &out_mtime,
+                        optional_ptr<ClientContext> context) {
+	try {
+		unique_ptr<FileSystem> fallback_local;
+		FileSystem &fs = [&]() -> FileSystem & {
+			if (context) {
+				return FileSystem::GetFileSystem(*context);
+			}
+			fallback_local = FileSystem::CreateLocal();
+			return *fallback_local;
+		}();
+		auto meta = fs.GetStatsIfExists(OpenFileInfo(path));
+		if (!meta || meta->file_size < 0) {
+			return false;
+		}
+		out_size = meta->file_size;
+		out_mtime = meta->last_modification_time;
+		return true;
+	} catch (...) {
 		return false;
 	}
-	out_size = meta->file_size;
-	out_mtime = meta->last_modification_time;
-	return true;
 }
 
 class IcebergMetadataCacheEntry final : public ObjectCacheEntry {
@@ -1197,9 +1210,12 @@ LogicalType IcebergMetadataCodec::IcebergPrimitiveToDuckType(const string &raw_t
 			string s_str = inner.substr(comma + 1);
 			StringUtil::Trim(p_str);
 			StringUtil::Trim(s_str);
-			auto precision = static_cast<uint8_t>(std::stoi(p_str));
-			auto scale = static_cast<uint8_t>(std::stoi(s_str));
-			return LogicalType::DECIMAL(precision, scale);
+			uint32_t precision = SafeParseUint32(p_str, "Iceberg decimal precision");
+			uint32_t scale = SafeParseUint32(s_str, "Iceberg decimal scale");
+			if (precision == 0 || precision > 38 || scale > precision) {
+				throw InvalidInputException("Invalid Iceberg decimal(%u, %u)", precision, scale);
+			}
+			return LogicalType::DECIMAL(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale));
 		}
 	}
 	return LogicalType::VARCHAR;
@@ -1463,7 +1479,7 @@ IcebergTableMetadata IcebergMetadataCodec::ReadMetadataFile(const string &path, 
 
 	if (context) {
 		cache_key = "iceberg_meta|" + CanonicalizeIcebergMetaPathKey(path);
-		has_stats = TryStatLocalIcebergFile(path, stat_size, stat_mtime);
+		has_stats = TryStatIcebergFile(path, stat_size, stat_mtime, context);
 		if (has_stats) {
 			auto cached = ObjectCache::GetObjectCache(*context).Get<IcebergMetadataCacheEntry>(cache_key);
 			if (cached && cached->file_size == stat_size && cached->last_modified == stat_mtime) {
@@ -1474,15 +1490,22 @@ IcebergTableMetadata IcebergMetadataCodec::ReadMetadataFile(const string &path, 
 		IcebergCacheMetrics::RecordMetadataMiss();
 	}
 
-	auto fs = FileSystem::CreateLocal();
-	auto handle = fs->OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
-	int64_t sz = fs->GetFileSize(*handle);
+	unique_ptr<FileSystem> fallback_local;
+	FileSystem &fs = [&]() -> FileSystem & {
+		if (context) {
+			return FileSystem::GetFileSystem(*context);
+		}
+		fallback_local = FileSystem::CreateLocal();
+		return *fallback_local;
+	}();
+	auto handle = fs.OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
+	int64_t sz = fs.GetFileSize(*handle);
 	if (sz < 0) {
 		throw IOException("Failed to determine size of Iceberg metadata file \"%s\"", path);
 	}
 	string content(static_cast<idx_t>(sz), '\0');
 	if (sz > 0) {
-		fs->Read(*handle, &content[0], sz, 0);
+		fs.Read(*handle, &content[0], sz, 0);
 	}
 	auto meta = ParseMetadataJson(content);
 
@@ -1680,7 +1703,7 @@ vector<IcebergManifestListEntry> IcebergManifestCodec::ReadManifestList(const st
 
 	if (context) {
 		cache_key = "iceberg_mlist|" + CanonicalizeIcebergMetaPathKey(path);
-		has_stats = TryStatLocalIcebergFile(path, stat_size, stat_mtime);
+		has_stats = TryStatIcebergFile(path, stat_size, stat_mtime, context);
 		if (has_stats) {
 			auto cached = ObjectCache::GetObjectCache(*context).Get<IcebergManifestListCacheEntry>(cache_key);
 			if (cached && cached->file_size == stat_size && cached->last_modified == stat_mtime) {
@@ -1691,7 +1714,7 @@ vector<IcebergManifestListEntry> IcebergManifestCodec::ReadManifestList(const st
 		IcebergCacheMetrics::RecordManifestListMiss();
 	}
 
-	auto avro = AvroOcfCodec::ReadFile(path);
+	auto avro = AvroOcfCodec::ReadFile(path, context);
 	vector<IcebergManifestListEntry> result;
 	result.reserve(avro.records.size());
 	for (auto &rec : avro.records) {
@@ -1744,7 +1767,7 @@ vector<IcebergManifestEntry> IcebergManifestCodec::ReadManifestFile(const string
 	if (context) {
 		cache_key = StringUtil::Format("iceberg_mfile|%s|%lld|%lld", CanonicalizeIcebergMetaPathKey(path),
 		                               list_entry.added_snapshot_id, list_entry.sequence_number);
-		has_stats = TryStatLocalIcebergFile(path, stat_size, stat_mtime);
+		has_stats = TryStatIcebergFile(path, stat_size, stat_mtime, context);
 		if (has_stats) {
 			auto cached = ObjectCache::GetObjectCache(*context).Get<IcebergManifestFileCacheEntry>(cache_key);
 			if (cached && cached->file_size == stat_size && cached->last_modified == stat_mtime) {
@@ -1755,7 +1778,7 @@ vector<IcebergManifestEntry> IcebergManifestCodec::ReadManifestFile(const string
 		IcebergCacheMetrics::RecordManifestMiss();
 	}
 
-	auto avro = AvroOcfCodec::ReadFile(path);
+	auto avro = AvroOcfCodec::ReadFile(path, context);
 	vector<IcebergManifestEntry> result;
 	result.reserve(avro.records.size());
 
@@ -1847,7 +1870,8 @@ vector<IcebergManifestEntry> IcebergManifestCodec::ReadManifestFile(const string
 int64_t IcebergManifestCodec::WriteManifestFile(const string &path, const IcebergTableMetadata &meta,
                                                 const IcebergSchema &schema, int64_t snapshot_id,
                                                 IcebergManifestContent content,
-                                                const vector<IcebergManifestEntry> &entries, const string &codec) {
+                                                const vector<IcebergManifestEntry> &entries, const string &codec,
+                                                optional_ptr<ClientContext> context) {
 	auto &spec = meta.GetDefaultPartitionSpec();
 	string avro_schema = BuildV2ManifestEntryAvroSchema(spec, schema);
 
@@ -1911,15 +1935,22 @@ int64_t IcebergManifestCodec::WriteManifestFile(const string &path, const Iceber
 		}));
 	}
 
-	AvroOcfCodec::WriteFile(path, avro_schema, records, header_meta, codec);
-	auto fs = FileSystem::CreateLocal();
-	auto handle = fs->OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
-	return fs->GetFileSize(*handle);
+	AvroOcfCodec::WriteFile(path, avro_schema, records, header_meta, codec, context);
+	unique_ptr<FileSystem> fallback_local;
+	FileSystem &fs = [&]() -> FileSystem & {
+		if (context) {
+			return FileSystem::GetFileSystem(*context);
+		}
+		fallback_local = FileSystem::CreateLocal();
+		return *fallback_local;
+	}();
+	auto handle = fs.OpenFile(path, FileOpenFlags::FILE_FLAGS_READ);
+	return fs.GetFileSize(*handle);
 }
 
 void IcebergManifestCodec::WriteManifestList(const string &path, const vector<IcebergManifestListEntry> &entries,
                                              int64_t snapshot_id, int64_t parent_snapshot_id, int64_t sequence_number,
-                                             const string &codec) {
+                                             const string &codec, optional_ptr<ClientContext> context) {
 	string avro_schema = BuildV2ManifestListAvroSchema();
 	unordered_map<string, string> header_meta;
 	header_meta["snapshot-id"] = to_string(snapshot_id);
@@ -1948,7 +1979,7 @@ void IcebergManifestCodec::WriteManifestList(const string &path, const vector<Ic
 		}));
 	}
 
-	AvroOcfCodec::WriteFile(path, avro_schema, records, header_meta, codec);
+	AvroOcfCodec::WriteFile(path, avro_schema, records, header_meta, codec, context);
 }
 
 //===--------------------------------------------------------------------===//

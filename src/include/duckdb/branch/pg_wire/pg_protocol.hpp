@@ -1,5 +1,5 @@
 //===----------------------------------------------------------------------===//
-//                         DuckDB / PGBranch
+//                         DuckDB
 //
 // duckdb/branch/pg_wire/pg_protocol.hpp
 //
@@ -46,6 +46,8 @@ struct PgConnectionParams {
 	string password;
 	string database = "postgres";
 	string schema = "public";
+	string sslmode;
+	vector<pair<string, string>> extra_params;
 
 	//! Parses either URI ("postgres://user:pass@host:port/db?schema=...") or libpq key=value syntax.
 	static PgConnectionParams Parse(const string &conn_str);
@@ -60,6 +62,9 @@ struct PgMessage {
 //! Cross-platform RAII TCP socket for PG Wire v3 client & server.
 class PgSocket : public TcpSocket {
 public:
+	static constexpr idx_t DEFAULT_MAX_MESSAGE_BYTES = 64ULL * 1024ULL * 1024ULL;
+	static constexpr idx_t MAX_ALLOWED_MESSAGE_BYTES = 256ULL * 1024ULL * 1024ULL;
+
 	PgSocket() = default;
 	explicit PgSocket(intptr_t native_fd) : TcpSocket(native_fd) {
 	}
@@ -73,12 +78,20 @@ public:
 
 	static PgSocket Connect(const string &host, uint16_t port);
 
+	void SetMaxMessageBytes(idx_t bytes);
+	idx_t GetMaxMessageBytes() const {
+		return max_message_bytes;
+	}
+
 	//! Sends a standard PG v3 message (1-byte type + 4-byte length + payload).
 	void SendPgMessage(char type, const vector<uint8_t> &payload);
 	//! Sends a startup packet (no type byte: 4-byte length + payload).
 	void SendStartupPacket(const vector<uint8_t> &payload);
 	//! Receives a standard PG v3 backend/frontend message.
 	PgMessage RecvPgMessage();
+
+private:
+	idx_t max_message_bytes = DEFAULT_MAX_MESSAGE_BYTES;
 };
 
 //! Big-endian wire helpers shared by PG client & PG Wire server.

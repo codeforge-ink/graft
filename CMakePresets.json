@@ -1,0 +1,110 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "graft-base",
+      "hidden": true,
+      "generator": "Ninja",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "BUILD_UNITTESTS": "ON",
+        "BUILD_SHELL": "ON"
+      }
+    },
+    {
+      "name": "graft-windows-base",
+      "hidden": true,
+      "inherits": "graft-base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "cl",
+        "CMAKE_CXX_COMPILER": "cl",
+        "CMAKE_CXX_FLAGS": "/DWIN32 /D_WINDOWS /EHsc /Zc:strictStrings",
+        "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "Embedded"
+      }
+    },
+    {
+      "name": "reldebug",
+      "displayName": "Graft RelWithDebInfo (Ninja)",
+      "description": "Cross-platform optimized build with debug symbols, graft CLI, and unittest",
+      "inherits": "graft-base",
+      "binaryDir": "${sourceDir}/build/reldebug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "debug",
+      "displayName": "Graft Debug (Ninja)",
+      "description": "Cross-platform debug build with graft CLI and unittest",
+      "inherits": "graft-base",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "windows-reldebug",
+      "displayName": "Graft Windows RelWithDebInfo (MSVC + Ninja)",
+      "description": "Windows MSVC RelWithDebInfo build pinning cl and /Zc:strictStrings",
+      "inherits": "graft-windows-base",
+      "binaryDir": "${sourceDir}/build/reldebug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo"
+      }
+    },
+    {
+      "name": "windows-debug",
+      "displayName": "Graft Windows Debug (MSVC + Ninja)",
+      "description": "Windows MSVC Debug build pinning cl and /Zc:strictStrings",
+      "inherits": "graft-windows-base",
+      "binaryDir": "${sourceDir}/build/debug",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "reldebug",
+      "configurePreset": "reldebug",
+      "targets": [
+        "graft",
+        "unittest"
+      ]
+    },
+    {
+      "name": "debug",
+      "configurePreset": "debug",
+      "targets": [
+        "graft",
+        "unittest"
+      ]
+    },
+    {
+      "name": "windows-reldebug",
+      "configurePreset": "windows-reldebug",
+      "targets": [
+        "graft",
+        "unittest"
+      ]
+    },
+    {
+      "name": "windows-debug",
+      "configurePreset": "windows-debug",
+      "targets": [
+        "graft",
+        "unittest"
+      ]
+    }
+  ]
+}
