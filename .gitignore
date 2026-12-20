@@ -294,8 +294,10 @@ cmake-build-release
 cmake-build-relwithdebinfo
 CMakeUserPresets.json
 
-# Generated documentation
+# Generated documentation (keep top-level Graft docs/)
 docs
+!/docs/
+!/docs/**
 
 # tests
 test/test.sql

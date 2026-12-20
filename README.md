@@ -1,9 +1,12 @@
 # Graft — Git-Style Branches Grafted Onto Any Running Database
 
-> **Zero migration. Zero database plugins. Zero writes to production.**  
-> Point Graft at any live database or lakehouse (**PostgreSQL**, **MySQL 8.0**, and **Apache Iceberg v1/v2 Local & REST Catalog** today; **SQLite & Parquet** on the roadmap) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, fast delta `DIFF`, LCA 3-way `MERGE`, OCC-guarded `EXPORT PATCH` / `PUSH BRANCH`, and a drop-in wire proxy** for `psql`, `mysql`, `psycopg`, DBeaver, and AI Agents.
+[![Graft CI](https://github.com/codeforge-ink/graft/actions/workflows/graft-ci.yml/badge.svg)](https://github.com/codeforge-ink/graft/actions/workflows/graft-ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
+> **Zero migration. Zero database plugins. Zero writes to production.**  
+> Point Graft at any live database or lakehouse (**Apache Iceberg v1/v2 Local & REST Catalog**, **PostgreSQL**, and **MySQL 8.0** in v0.1; **SQLite, Parquet, and Delta Lake** on the roadmap) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, instant `DIFF`, 3-way `MERGE`, conflict-checked `EXPORT PATCH` / `PUSH BRANCH`, and drop-in wire proxies** for `psql`, `mysql` CLI, `psycopg`, `pymysql`, `mysql-connector-python`, and AI Agents.
+
+Powered by **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**. Looking for architecture diagrams and internals? See **[docs/architecture.md](docs/architecture.md)**.
 
 ---
 
@@ -11,84 +14,66 @@ Built in C++ on top of **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**.
 
 | Problem | Traditional Approach | With **Graft** |
 | :--- | :--- | :--- |
-| **AI Coding / Data Agent sandbox** | Give agent a read-only replica (can't test writes) or a slow dump clone | Give agent a live CoW branch in **~5 ms**; agent runs full `INSERT`/`UPDATE`/`DELETE`/`ALTER` with **0 writes to production** |
+| **AI Coding / Data Agent sandbox** | Give agent a read-only replica (can't test writes) or a slow dump clone | Give agent a live branch in **~5 ms**; run full `INSERT`/`UPDATE`/`DELETE`/`ALTER` with **0 writes to production** and `--sandbox` guardrails |
 | **Schema & data migration dry-runs** | Clone tens of GBs to staging before testing | `MOUNT` copies **0 rows**; test DDL + DML on a branch, inspect `DIFF`, then `EXPORT PATCH` |
-| **Data PR workflow** | Ad-hoc SQL scripts run directly on production | `CREATE BRANCH` → `DIFF` → `MERGE BRANCH` (3-way LCA) → OCC-checked `PUSH BRANCH` |
-| **Offline / high-speed analytics** | Hammer production DB with repeated `GROUP BY` scans | `FREEZE TABLE` snapshots hot tables locally into DuckDB columnar CoW storage (**~40x faster**) |
+| **Data PR workflow** | Ad-hoc SQL scripts run directly on production | `CREATE BRANCH` → `DIFF` → `MERGE BRANCH` (3-way) → conflict-checked `PUSH BRANCH` |
+| **Offline / high-speed analytics** | Hammer production DB with repeated `GROUP BY` scans | `FREEZE TABLE` snapshots hot tables locally into columnar storage for fast offline analytics |
 
 ---
 
-## Architecture
+## Features & Capabilities
 
-```mermaid
-flowchart TD
-    subgraph Frontends["Drop-in Frontends"]
-        CLI["graft CLI (ClickHouse-style PrettyCompact REPL)"]
-        Wire["graft serve (Wire Proxy: psql / psycopg / DBeaver)"]
-        MCP["tools/graft/mcp_server.py (AI Agent MCP Sandbox)"]
-    end
+### Zero-Copy Branching & Time Travel
+- **Instant O(1) branches**: Create, switch, commit, rewind (`RESET BRANCH`), and drop branches in milliseconds without duplicating table data.
+- **Full commit history**: Track linear commits and 2-parent merges with `SHOW BRANCHES` and `SHOW BRANCH LOG`, and reclaim unused branch storage with `VACUUM BRANCHES`.
+- **Cross-branch time-travel SQL**: Query and join any branch or historical commit inside a single SQL statement using `AT (BRANCH => '<ref>')` and `AT (COMMIT => <id>)`.
 
-    subgraph SQL["First-Class Branch SQL (DuckDB 2.0 PEG Parser)"]
-        PEG["MOUNT / SHOW MOUNTED TABLES / CREATE|USE|DROP|COMMIT|MERGE|PUSH BRANCH / DIFF / EXPORT PATCH / FREEZE TABLE / AT (BRANCH => ...)"]
-    end
+### Live Multi-Engine Mounting & Federated SQL
+- **Zero-copy mounting**: Mount live **Apache Iceberg v1/v2** (local filesystem, REST Catalog, HTTPS/OAuth2), **PostgreSQL**, and **MySQL 8.0** schemas without installing upstream plugins or copying rows.
+- **Isolated DML & schema evolution**: Run `INSERT`, `UPDATE`, `DELETE`, and `ALTER TABLE` on any branch with **zero writes** to the upstream database or warehouse.
+- **Cross-engine federated queries**: Mount PostgreSQL, MySQL, and Iceberg into the same Graft store and join across engines and branches in one query.
+- **On-demand local materialization**: Run `FREEZE TABLE` to materialize hot tables into local columnar storage for high-speed offline analytics while keeping other branches live.
+- **Full Apache Iceberg v1/v2 support**: Handles schema evolution, manifest pruning, partitioned tables, v2 Position & Equality deletes, and user-declared logical keys via `set_table_key()`.
 
-    subgraph Overlay["Upstream Overlay Engine (src/branch/pg_overlay/)"]
-        Scan["Merge-on-Read Scan (WHERE & Projection Pushdown)"]
-        DML["DML Interceptor (Zero upstream writes -> local CoW delta)"]
-        DiffMerge["Fast O(|Delta|) DIFF, LCA 3-Way MERGE, OCC PATCH & Atomic PUSH"]
-    end
+### Data PR Workflow (`DIFF`, 3-Way `MERGE`, Safe Write-Back)
+- **Fast delta-only `DIFF`**: Compare any two branches or commits (`ADDED` / `MODIFIED` / `DELETED`) without scanning untouched upstream rows.
+- **3-way `MERGE` with conflict resolution**: Merge branches cleanly using common-ancestor 3-way reconciliation with `abort`, `ours`, or `theirs` strategies and inspectable `merge_conflicts()`.
+- **Auditable patches & atomic write-back**: Generate reviewable, conflict-guarded SQL scripts with `EXPORT PATCH`, or atomically write verified branch changes back to PostgreSQL, MySQL, or Apache Iceberg with `PUSH BRANCH` (automatic rollback if upstream data drifted).
 
-    subgraph Kernel["Single-File CoW Branching Kernel (src/branch/ + Storage)"]
-        DAG["BranchSuperblock + Commit DAG (2-parent merges) + Snapshot Catalogs"]
-        Blocks["Immutable Sealed MetadataBlocks + Mark-and-Sweep GC (VACUUM BRANCHES)"]
-    end
-
-    Upstream[("Any Running Database / Lakehouse (PostgreSQL · MySQL 8.0 · Apache Iceberg v1/v2)")]
-
-    CLI --> PEG
-    Wire --> PEG
-    MCP --> CLI
-    PEG --> Scan & DML & DiffMerge
-    Scan -->|"Read-only SELECT (pushdown)"| Upstream
-    DiffMerge -.->|"Explicit PUSH (single TX + SHA-256 OCC)"| Upstream
-    DML & DiffMerge --> DAG --> Blocks
-```
+### Drop-In Clients, Wire Proxies & AI Agent Sandbox
+- **Interactive CLI**: Pretty-formatted SQL shell (`graft`), structured `--json` mode for scripting, and one-shot `-c` execution.
+- **PostgreSQL & MySQL wire proxies**: Connect existing tools and drivers (`psql`, `psycopg`, `mysql` CLI, `pymysql`, `mysql-connector-python`) directly to Graft via `graft serve`, with per-session branch pinning (`-c branch=<name>` for PG, `db/branch` or `db@branch` for MySQL).
+- **Security & sandboxing**: Built-in `--sandbox` mode (blocks external access, `MOUNT`, `PUSH BRANCH`, and file export), wire authentication tokens (required for non-loopback binds), TLS support, and automatic credential redaction.
+- **AI Agent MCP server**: Ready-to-use Model Context Protocol server (`tools/graft/mcp_server.py`) running in `--sandbox` mode by default so coding and data agents can safely branch, query, mutate, diff, merge, and export patches.
 
 ---
 
-## 30-Second Quickstart
+## Quickstart 1: Zero-Dependency 30-Second Apache Iceberg Demo
 
-### 1. Interactive CLI
+No external PostgreSQL or MySQL server required—only the compiled `graft` binary and Python 3:
 
 ```bash
-graft --mount "postgres://readonly:pass@127.0.0.1:5432/demo" --store demo.graft
+# 1. Seed local Apache Iceberg v2 tables (./demo_iceberg/retail/{products,orders})
+python scripts/graft/seed_demo.py --iceberg-only
+
+# 2. Mount the Iceberg warehouse in Graft (0 rows copied!)
+./build/reldebug/graft --mount "iceberg://./demo_iceberg?schema=retail" --store demo.graft
 ```
 
 ```sql
-Graft v0.1 — Mounted postgres://readonly@127.0.0.1:5432/demo?schema=public (3 tables, 0 rows copied)
+Graft v0.1 — Mounted iceberg://./demo_iceberg?schema=retail (2 tables, 0 rows copied)
 
 graft [main]> CREATE BRANCH exp_pricing;
 graft [main]> USE BRANCH exp_pricing;
 
--- Arbitrary DML & DDL: isolated in local CoW delta, ZERO writes to upstream!
+-- Arbitrary DML & DDL: isolated to this branch, ZERO writes to demo_iceberg!
 graft [exp_pricing]> UPDATE products SET price = 99.0 WHERE id = 1;
 graft [exp_pricing]> DELETE FROM products WHERE id = 6;
-graft [exp_pricing]> INSERT INTO products VALUES (7, 'Standing Desk', 'office', 499.0, 15);
+graft [exp_pricing]> INSERT INTO products VALUES (9, 'Standing Desk Pro', 'office', 549.0, 10);
 graft [exp_pricing]> ALTER TABLE products ADD COLUMN discount DOUBLE DEFAULT 0.1;
 graft [exp_pricing]> COMMIT BRANCH 'pricing experiment';
 
-graft [exp_pricing]> SELECT id, name, price, discount FROM products ORDER BY id;
-    ┌─id─┬─name───────────────────────┬─price─┬─discount─┐
- 1. │  1 │ Mechanical Keyboard        │  99.0 │      0.1 │
- 2. │  2 │ Noise-Canceling Headphones │ 249.0 │      0.1 │
- 3. │  3 │ USB-C Dock                 │  89.0 │      0.1 │
- 4. │  4 │ Ergonomic Mouse            │  69.0 │      0.1 │
- 5. │  5 │ 4K Monitor                 │ 399.0 │      0.1 │
- 6. │  7 │ Standing Desk              │ 499.0 │      0.1 │
-    └────┴────────────────────────────┴───────┴──────────┘
-6 rows in set. Elapsed: 0.014 sec.
-
--- Instant delta-only DIFF (0 queries to upstream)
+-- Instant delta-only DIFF
 graft [exp_pricing]> SELECT table_name, diff_type, pk_key, from_row, to_row
                      FROM DIFF('main', 'exp_pricing', 'products') ORDER BY pk_key;
 
@@ -98,46 +83,103 @@ graft [exp_pricing]> SELECT e.id, m.price AS old_price, e.price AS new_price
                      JOIN products m AT (BRANCH => 'main') ON e.id = m.id
                      WHERE e.price <> m.price;
 
--- Export auditable, OCC-guarded SQL patch
+-- Export auditable, conflict-guarded SQL patch (or PUSH BRANCH back as an Iceberg snapshot)
 graft [exp_pricing]> EXPORT PATCH FROM main TO exp_pricing TABLE products;
-
--- Or atomically push to upstream with SHA-256 optimistic concurrency control
-graft [exp_pricing]> PUSH BRANCH exp_pricing TO 'postgres://writer:pass@127.0.0.1:5432/demo';
 ```
 
-### 2. Drop-In Wire Proxy (`graft serve`)
+---
 
-Connect **`psql`**, **Python `psycopg`**, **DBeaver**, or **DataGrip** simply by changing the port to `5433`:
+## Quickstart 2: Federated Databases, Wire Proxies & AI Agents
+
+### 1. Federated PostgreSQL + MySQL 8.0 + Iceberg
 
 ```bash
-graft serve --mount "postgres://readonly:pass@127.0.0.1:5432/demo" \
-            --store demo.graft \
-            --listen 127.0.0.1:5433
+docker compose up -d
+python -m pip install -r scripts/graft/requirements.txt
+python scripts/graft/seed_demo.py
 ```
 
-**With `psql` (pin each session to its own branch via startup options):**
+Mount all three engines in one Graft store and run cross-engine, cross-branch SQL:
+
 ```bash
+./build/reldebug/graft --store federated.graft -c "
+  MOUNT 'postgres://postgres:graft@127.0.0.1:5432/demo?schema=crm';
+  MOUNT 'mysql://root:graft@127.0.0.1:3307/inventory';
+  MOUNT 'iceberg://./demo_iceberg?schema=retail';
+  COMMIT BRANCH 'mount 3 engines';
+  CREATE BRANCH q4_sim;
+  USE BRANCH q4_sim;
+  UPDATE customers SET credit_limit = credit_limit * 1.2 WHERE customer_id <= 3;
+  UPDATE warehouses SET stock_qty = stock_qty + 50 WHERE product_id <= 3;
+  UPDATE products SET price = price * 0.85 WHERE id IN (1, 2);
+  COMMIT BRANCH 'q4 promotion';
+  SELECT o.order_id, c.customer_name, c.credit_limit, p.price, w.stock_qty
+  FROM orders o
+  JOIN customers c ON o.customer = c.customer_name
+  JOIN products p ON o.product_id = p.id
+  JOIN warehouses w ON p.id = w.product_id
+  ORDER BY o.order_id;
+"
+```
+
+### 2. Drop-In Wire Proxies (`graft serve`)
+
+**PostgreSQL Wire v3 (`psql` & `psycopg`):**
+```bash
+./build/reldebug/graft serve \
+  --protocol pg \
+  --mount "postgres://postgres:graft@127.0.0.1:5432/demo?schema=crm" \
+  --store demo_pg.graft \
+  --listen 127.0.0.1:5433
+```
+
+```bash
+# Pin each psql session to its own branch
 psql "postgres://postgres@127.0.0.1:5433/demo?options=-c%20branch%3Dmain"
-psql "postgres://postgres@127.0.0.1:5433/demo?options=-c%20branch%3Dexp_pricing"
+psql "postgres://postgres@127.0.0.1:5433/demo?options=-c%20branch%3Dq4_sim"
 ```
 
-**With Python `psycopg` v3 (supports Simple + Binary Parameterized Extended Queries):**
 ```python
 import psycopg
 
 with psycopg.connect(
     "postgres://postgres@127.0.0.1:5433/demo",
-    options="-c branch=exp_pricing",
+    options="-c branch=q4_sim",
     autocommit=True,
 ) as conn:
-    conn.execute("UPDATE products SET price = %s WHERE id = %s", (79.0, 1))
-    diffs = conn.execute("SELECT diff_type, pk_key FROM DIFF('main', 'exp_pricing', 'products')").fetchall()
-    print(diffs)
+    conn.execute("UPDATE customers SET credit_limit = %s WHERE customer_id = %s", (75000.0, 1))
+    print(conn.execute("SELECT diff_type, pk_key FROM DIFF('main', 'q4_sim', 'customers')").fetchall())
 ```
 
-### 3. AI Agent MCP Sandbox (`tools/graft/mcp_server.py`)
+**MySQL Wire v10 (`mysql` CLI, `pymysql`, & `mysql-connector-python`):**
+```bash
+./build/reldebug/graft serve \
+  --protocol mysql \
+  --mount "mysql://root:graft@127.0.0.1:3307/inventory" \
+  --store demo_mysql.graft \
+  --listen 127.0.0.1:3308
+```
 
-Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_branch`, `graft_query`, `graft_diff`, `graft_export_patch`, and `graft_merge`:
+```bash
+# Pin branch directly in the MySQL database name (db/branch or db@branch)
+mysql -h 127.0.0.1 -P 3308 -u root "inventory/main"
+mysql -h 127.0.0.1 -P 3308 -u root "inventory/q4_sim"
+```
+
+```python
+import pymysql
+
+conn = pymysql.connect(host="127.0.0.1", port=3308, user="root", database="inventory/q4_sim", autocommit=True)
+with conn.cursor() as cur:
+    cur.execute("UPDATE warehouses SET stock_qty = %s WHERE product_id = %s", (99, 1))
+    cur.execute("SELECT diff_type, pk_key FROM DIFF('main', 'q4_sim', 'warehouses')")
+    print(cur.fetchall())
+conn.close()
+```
+
+### 3. AI Agent MCP Server
+
+`tools/graft/mcp_server.py` runs in `--sandbox` mode by default and exposes `graft_list_branches`, `graft_create_branch`, `graft_query`, `graft_diff`, `graft_export_patch`, and `graft_merge`:
 
 ```json
 {
@@ -146,10 +188,11 @@ Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_b
       "command": "python",
       "args": [
         "tools/graft/mcp_server.py",
-        "--graft", "./build/reldebug/graft",
-        "--mount", "postgres://readonly:pass@127.0.0.1:5432/demo",
         "--store", "./agent_sandbox.graft"
-      ]
+      ],
+      "env": {
+        "GRAFT_MOUNT_URI": "iceberg://./demo_iceberg?schema=retail"
+      }
     }
   }
 }
@@ -157,78 +200,64 @@ Zero-dependency stdio MCP server exposing `graft_list_branches`, `graft_create_b
 
 ---
 
-## SQL Reference
+## SQL Capabilities Overview
 
-| Category | Syntax | Description |
+| Category | Syntax | Capability |
 | :--- | :--- | :--- |
-| **Mount & Freeze** | `MOUNT '<uri>' [SCHEMA '<name>']` | Mount upstream schema & primary keys (`postgres://`, `mysql://`, `iceberg://`, `iceberg+rest://`; 0 rows copied) |
-| | `SELECT * FROM set_table_key('<tbl>', '<cols>')` | Declare logical primary key columns for keyless tables (e.g. Iceberg tables without `identifier-field-ids`) |
-| | `SHOW MOUNTED TABLES` | List mounted overlay tables, PKs, and freeze status |
-| | `FREEZE TABLE <tbl>` | Materialize upstream table + branch delta into local CoW columnar storage |
-| **Branching (CoW)** | `CREATE BRANCH <name> [FROM <ref>]` | Create O(1) zero-copy branch |
-| | `USE BRANCH <name>` | Switch active branch |
-| | `SHOW BRANCHES` / `SHOW BRANCH LOG [<ref>]` | Inspect branches and Commit DAG history |
-| | `COMMIT BRANCH ['<message>']` | Seal an immutable CoW commit |
-| | `RESET BRANCH <name> TO COMMIT <id>` | Rewind branch pointer to an earlier commit |
-| | `DROP BRANCH <name>` / `VACUUM BRANCHES` | Delete branch and reclaim orphan blocks via Mark-and-Sweep GC |
+| **Mount & Freeze** | `MOUNT '<uri>' [SCHEMA '<name>']` | Mount upstream schema & keys (`postgres://`, `mysql://`, `iceberg://`, `iceberg+rest://`, `iceberg+https://`; 0 rows copied) |
+| | `SELECT * FROM set_table_key('<tbl>', '<cols>')` | Declare logical primary key columns for keyless tables |
+| | `SHOW MOUNTED TABLES` | List mounted tables, keys, freeze status, and redacted source URIs |
+| | `FREEZE TABLE <tbl>` | Snapshot upstream table + branch changes into local columnar storage |
+| **Branching** | `CREATE BRANCH <name> [FROM <ref>]` | Create an instant zero-copy branch |
+| | `USE BRANCH <name>` | Switch the active branch |
+| | `SHOW BRANCHES` / `SHOW BRANCH LOG [<ref>]` | Inspect branches and commit history |
+| | `COMMIT BRANCH ['<message>']` | Seal an immutable branch commit |
+| | `RESET BRANCH <name> TO COMMIT <id>` | Rewind a branch to an earlier commit |
+| | `DROP BRANCH <name>` / `VACUUM BRANCHES` | Delete branches and reclaim unused storage |
 | **Time Travel** | `SELECT ... FROM <tbl> [alias] AT (BRANCH => '<ref>')` | Query any branch or commit (`AT (COMMIT => <id>)`) in the same SQL |
-| **Diff & 3-Way Merge** | `SELECT * FROM DIFF('<from>', '<to>' [, '<tbl>'])` | Fast delta-only row diff (`ADDED` / `MODIFIED` / `DELETED`) |
-| | `MERGE BRANCH <src> [WITH STRATEGY '<abort\|ours\|theirs>']` | LCA-based PK 3-way merge with 2-parent merge commit |
+| **Diff & Merge** | `SELECT * FROM DIFF('<from>', '<to>' [, '<tbl>'])` | Fast delta-only row diff (`ADDED` / `MODIFIED` / `DELETED`) |
+| | `MERGE BRANCH <src> [WITH STRATEGY '<abort\|ours\|theirs>']` | 3-way branch merge with configurable conflict strategy |
 | | `SELECT * FROM merge_conflicts()` | Inspect unresolved conflicts from the last `MERGE BRANCH` |
-| **Safe Write-Back** | `EXPORT PATCH FROM <base> TO <target> [TABLE '<tbl>']` | Generate idempotent, OCC-guarded SQL patch |
-| | `PUSH BRANCH <ref> [TO '<uri>'] [TABLE '<tbl>']` | Single-TX atomic push with live SHA-256 OCC hash check & auto-rollback |
+| **Safe Write-Back** | `EXPORT PATCH FROM <base> TO <target> [TABLE '<tbl>']` | Generate idempotent, conflict-guarded SQL patch |
+| | `PUSH BRANCH <ref> [TO '<uri>'] [TABLE '<tbl>']` | Atomic conflict-checked write-back with automatic rollback on drift |
 
 ---
 
-## Benchmarks
-
-Measured locally on Windows 11 (MSVC 19.44 `reldebug`) against a live **PostgreSQL 17.5** instance with a **50,000-row** table (`scripts/graft/benchmark_graft.py`):
-
-| Operation | Result | Notes |
-| :--- | ---: | :--- |
-| `MOUNT` (50,000-row upstream table) | **205.8 ms** | **0 rows copied** (`780 KB` store file) |
-| `CREATE BRANCH` (avg / median of 20) | **5.66 ms / 5.37 ms** | Includes durable CoW superblock checkpoint |
-| `USE BRANCH` switch (avg of 10) | **5.22 ms** | Instant catalog & metadata pointer reload |
-| `DIFF('main', 'exp_10')` (100 changed rows / 50K) | **6.12 ms** | **0 queries sent to upstream** |
-| Live Overlay `GROUP BY` (50K rows) | **220.7 ms** | Streamed via wire overlay + local delta merge |
-| `FREEZE TABLE` (50K rows) | **207.5 ms** | One-time snapshot to DuckDB columnar CoW |
-| Frozen DuckDB `GROUP BY` (50K rows) | **5.57 ms** | **39.7x faster** & works 100% offline |
-
----
-
-## Building & Testing
+## Quick Build
 
 ```bash
-# Configure & build graft CLI + unittest (Ninja + CMake presets)
+# Linux & macOS
 cmake --preset reldebug
 cmake --build build/reldebug --target graft unittest
 
-# Run all Graft C++ test suites (M1 CoW kernel, PG, MySQL, Native Iceberg, Wire Servers)
-./build/reldebug/test/unittest "test/sql/branch/*"
-./build/reldebug/test/unittest "[pg_overlay]"
-./build/reldebug/test/unittest "[pg_diff_merge_push]"
-./build/reldebug/test/unittest "[graft_pg_server]"
-./build/reldebug/test/unittest "[mysql_overlay]"
-./build/reldebug/test/unittest "[mysql_diff_merge_push]"
-./build/reldebug/test/unittest "[graft_mysql_server]"
-./build/reldebug/test/unittest "[iceberg_overlay]"
-./build/reldebug/test/unittest "[iceberg_diff_merge_push]"
+# Windows (inside MSVC x64 Native Tools prompt)
+cmake --preset windows-reldebug
+cmake --build build/reldebug --target graft unittest
 
-# Run live integration tests (PostgreSQL, MySQL, Iceberg REST Catalog + PG Wire Proxy)
-python scripts/graft/test_psycopg_integration.py
-python scripts/graft/test_mysql_integration.py
-python scripts/graft/test_iceberg_integration.py
-
-# Run 50K-row benchmark suite
-python scripts/graft/benchmark_graft.py
+# Verify the CLI binary
+./build/reldebug/graft --version
 ```
+
+For full prerequisites, test suites, and reproducible benchmarks, see **[Building, Testing, and Benchmarks](docs/wire-proxies-and-security.md#building-testing-and-benchmarks)** and **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+
+---
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| **[Architecture Overview](docs/architecture.md)** | System diagram, end-to-end request lifecycle, and codebase module map |
+| **[CoW Branching Kernel](docs/cow-branching-kernel.md)** | Single-file storage layout, Commit DAG, snapshot catalog cache, time travel, PEG grammar, and GC |
+| **[Overlay Engine & Connectors](docs/overlay-and-engines.md)** | Delta storage, vectorized Merge-on-Read, connection pooling, Apache Iceberg v1/v2 engine, `DIFF`, 3-way `MERGE`, and `PUSH BRANCH` |
+| **[Wire Proxies, Security & Dev Guide](docs/wire-proxies-and-security.md)** | PG/MySQL wire servers, multi-session concurrency, TLS, `--sandbox`, credential protection, MCP internals, build/test suites, and benchmarks |
+| **[Contributing](CONTRIBUTING.md)** | Contribution guidelines, coding standards, and PR checklist |
 
 ---
 
 ## Roadmap
 
-- **v0.1 (Current)**: Single-file CoW branching kernel, PostgreSQL, MySQL 8.0, and zero-dependency **Apache Iceberg v1/v2 (Local & REST Catalog)** engine adapters, PG Wire v3 & MySQL Wire v10 proxies, database-agnostic `MOUNT` / `set_table_key` / `SHOW MOUNTED TABLES` / `PUSH BRANCH` SQL, `DIFF`, LCA 3-way `MERGE`, OCC `EXPORT PATCH`, `FREEZE TABLE`, ClickHouse-style CLI, and AI Agent MCP server.
-- **v0.2**: Logical replication CDC for live-frozen synchronization, first-class `SET KEY` DDL syntax, extended catalog reflection for GUI clients (DBeaver/DataGrip/pgAdmin).
+- **v0.1 (Current)**: Single-file Copy-on-Write branching store, live **PostgreSQL**, **MySQL 8.0**, and **Apache Iceberg v1/v2** (Local, REST & HTTPS) mounting, PostgreSQL Wire v3 & MySQL Wire v10 proxies, wire authentication & `--sandbox` mode, credential redaction, fast `DIFF`, 3-way `MERGE`, conflict-checked `EXPORT PATCH` / `PUSH BRANCH`, `FREEZE TABLE`, interactive CLI, and sandboxed AI Agent MCP server.
+- **v0.2**: Extended catalog reflection for GUI clients (**DBeaver, DataGrip, pgAdmin**), logical replication CDC for live-frozen synchronization, and first-class `SET KEY` DDL syntax.
 - **v0.3**: Remote branch push/pull over S3/object storage & additional adapters (**SQLite, Parquet, Delta Lake**).
 
 ---
