@@ -4,9 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > **Zero migration. Zero database plugins. Zero writes to production.**  
-> Point Graft at any live database or lakehouse (**Apache Iceberg v1/v2 Local & REST Catalog**, **PostgreSQL**, and **MySQL 8.0** in v0.1; **SQLite, Parquet, and Delta Lake** on the roadmap) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, instant `DIFF`, 3-way `MERGE`, conflict-checked `EXPORT PATCH` / `PUSH BRANCH`, and drop-in wire proxies** for `psql`, `mysql` CLI, `psycopg`, `pymysql`, `mysql-connector-python`, and AI Agents.
-
-Powered by **DuckDB 2.0 LTS (`v2.0-cyanoptera`)**. Looking for architecture diagrams and internals? See **[docs/architecture.md](docs/architecture.md)**.
+> Point Graft at any live database or lakehouse (**Apache Iceberg v1/v2 Local & REST Catalog**, **PostgreSQL**, and **MySQL 8.0** in v0.1) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, instant `DIFF`, 3-way `MERGE`, conflict-checked `EXPORT PATCH` / `PUSH BRANCH`, and drop-in wire proxies** for `psql`, `mysql` CLI, `psycopg`, `pymysql`, `mysql-connector-python`, and AI Agents.
 
 ---
 
@@ -239,26 +237,6 @@ cmake --build build/reldebug --target graft unittest
 ```
 
 For full prerequisites, test suites, and reproducible benchmarks, see **[Building, Testing, and Benchmarks](docs/wire-proxies-and-security.md#building-testing-and-benchmarks)** and **[CONTRIBUTING.md](CONTRIBUTING.md)**.
-
----
-
-## Documentation
-
-| Document | Contents |
-| :--- | :--- |
-| **[Architecture Overview](docs/architecture.md)** | System diagram, end-to-end request lifecycle, and codebase module map |
-| **[CoW Branching Kernel](docs/cow-branching-kernel.md)** | Single-file storage layout, Commit DAG, snapshot catalog cache, time travel, PEG grammar, and GC |
-| **[Overlay Engine & Connectors](docs/overlay-and-engines.md)** | Delta storage, vectorized Merge-on-Read, connection pooling, Apache Iceberg v1/v2 engine, `DIFF`, 3-way `MERGE`, and `PUSH BRANCH` |
-| **[Wire Proxies, Security & Dev Guide](docs/wire-proxies-and-security.md)** | PG/MySQL wire servers, multi-session concurrency, TLS, `--sandbox`, credential protection, MCP internals, build/test suites, and benchmarks |
-| **[Contributing](CONTRIBUTING.md)** | Contribution guidelines, coding standards, and PR checklist |
-
----
-
-## Roadmap
-
-- **v0.1 (Current)**: Single-file Copy-on-Write branching store, live **PostgreSQL**, **MySQL 8.0**, and **Apache Iceberg v1/v2** (Local, REST & HTTPS) mounting, PostgreSQL Wire v3 & MySQL Wire v10 proxies, wire authentication & `--sandbox` mode, credential redaction, fast `DIFF`, 3-way `MERGE`, conflict-checked `EXPORT PATCH` / `PUSH BRANCH`, `FREEZE TABLE`, interactive CLI, and sandboxed AI Agent MCP server.
-- **v0.2**: Extended catalog reflection for GUI clients (**DBeaver, DataGrip, pgAdmin**), logical replication CDC for live-frozen synchronization, and first-class `SET KEY` DDL syntax.
-- **v0.3**: Remote branch push/pull over S3/object storage & additional adapters (**SQLite, Parquet, Delta Lake**).
 
 ---
 
