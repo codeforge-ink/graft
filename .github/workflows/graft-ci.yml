@@ -81,7 +81,6 @@ jobs:
     needs: lint
     runs-on: ubuntu-latest
     env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
       CCACHE_MAXSIZE: 2G
       CCACHE_COMPRESSION: 'true'
     steps:
@@ -110,6 +109,8 @@ jobs:
             ccache-ubuntu-reldebug-
 
       - name: Configure and build graft & unittest
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/ccache
         run: |
           ccache -z
           cmake --preset reldebug
