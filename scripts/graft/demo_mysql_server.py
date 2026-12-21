@@ -21,7 +21,6 @@ import sys
 import threading
 from typing import Dict, List, Optional, Tuple
 
-
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 3307
 DEFAULT_USER = "root"
@@ -108,9 +107,7 @@ def build_col_def(
     return bytes(out)
 
 
-def send_resultset(
-    conn: socket.socket, seq: int, cols: List[bytes], rows: List[List[Optional[bytes]]]
-) -> int:
+def send_resultset(conn: socket.socket, seq: int, cols: List[bytes], rows: List[List[Optional[bytes]]]) -> int:
     seq = send_pkt(conn, write_lenenc_int(len(cols)), seq)
     for c in cols:
         seq = send_pkt(conn, c, seq)
@@ -214,8 +211,7 @@ def seed_sqlite_db(db_path: str, reset: bool = False) -> None:
     conn = sqlite3.connect(db_path)
     try:
         if need_seed:
-            conn.executescript(
-                """
+            conn.executescript("""
                 CREATE TABLE warehouses (
                     product_id INTEGER PRIMARY KEY,
                     warehouse_code VARCHAR(32) NOT NULL,
@@ -249,8 +245,7 @@ def seed_sqlite_db(db_path: str, reset: bool = False) -> None:
                     (5004, 104, 'SF-Express', 'processing',  9.5),
                     (5005, 105, 'DHL',        'shipped',    35.0),
                     (5006, 106, 'UPS',        'in_transit', 42.0);
-                """
-            )
+                """)
             conn.commit()
     finally:
         conn.close()
@@ -392,8 +387,7 @@ class DemoMysqlServer:
                             t_want = mt.group(1).lower() if mt else ""
                             c_want = mc.group(1).lower() if mc else ""
                             found = any(
-                                r[0].decode().lower() == t_want and r[1].decode().lower() == c_want
-                                for r in col_rows
+                                r[0].decode().lower() == t_want and r[1].decode().lower() == c_want for r in col_rows
                             )
                             cols = [build_col_def(self.schema, "", "1", MYSQL_FIELD_LONG)]
                             send_resultset(cli, rseq, cols, [[b"1"]] if found else [])
@@ -441,9 +435,7 @@ class DemoMysqlServer:
                                 cols.append(build_col_def(self.schema, tname, cname, ftype))
                             out_rows: List[List[Optional[bytes]]] = []
                             for row in cur.fetchall():
-                                out_rows.append(
-                                    [None if v is None else str(v).encode("utf-8") for v in row]
-                                )
+                                out_rows.append([None if v is None else str(v).encode("utf-8") for v in row])
                             send_resultset(cli, rseq, cols, out_rows)
                         else:
                             affected = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0

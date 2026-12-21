@@ -487,13 +487,11 @@ def run_1m_mor_benchmarks(graft_bin: str, tmp_dir: str):
                 del_ms = round((time.perf_counter() - t_d) * 1000.0, 2)
 
                 t_i = time.perf_counter()
-                conn.execute(
-                    """
+                conn.execute("""
                     INSERT INTO iceberg_1m
                     SELECT 1000000 + i, 'new_cat', 99.5, 'us-east'
                     FROM range(1, 501) t(i)
-                    """
-                )
+                    """)
                 ins_ms = round((time.perf_counter() - t_i) * 1000.0, 2)
 
                 t_c = time.perf_counter()

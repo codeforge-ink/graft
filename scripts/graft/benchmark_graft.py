@@ -60,18 +60,15 @@ def setup_pg_bench_table(pg_uri: str) -> None:
     with psycopg.connect(pg_uri, autocommit=True) as conn:
         conn.execute("DROP SCHEMA IF EXISTS bench CASCADE")
         conn.execute("CREATE SCHEMA bench")
-        conn.execute(
-            """
+        conn.execute("""
             CREATE TABLE bench.events (
                 id INTEGER PRIMARY KEY,
                 category VARCHAR(32) NOT NULL,
                 amount DOUBLE PRECISION NOT NULL,
                 region VARCHAR(16) NOT NULL
             )
-            """
-        )
-        conn.execute(
-            f"""
+            """)
+        conn.execute(f"""
             INSERT INTO bench.events (id, category, amount, region)
             SELECT
                 g,
@@ -90,8 +87,7 @@ def setup_pg_bench_table(pg_uri: str) -> None:
                     ELSE 'us-west'
                 END
             FROM generate_series(1, {NUM_ROWS}) AS g
-            """
-        )
+            """)
 
 
 def teardown_pg_bench_table(pg_uri: str) -> None:
