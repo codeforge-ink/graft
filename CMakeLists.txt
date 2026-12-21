@@ -18,9 +18,12 @@ endif()
 if(WIN32)
   list(APPEND DUCKDB_SYSTEM_LIBS secur32 crypt32)
 else()
-  if(APPLE AND NOT DEFINED OPENSSL_ROOT_DIR AND NOT DEFINED ENV{OPENSSL_ROOT_DIR})
-    foreach(_graft_ossl_dir "/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3" "/opt/homebrew/opt/openssl"
-                            "/usr/local/opt/openssl")
+  if(APPLE
+     AND NOT DEFINED OPENSSL_ROOT_DIR
+     AND NOT DEFINED ENV{OPENSSL_ROOT_DIR})
+    foreach(_graft_ossl_dir
+            "/opt/homebrew/opt/openssl@3" "/usr/local/opt/openssl@3"
+            "/opt/homebrew/opt/openssl" "/usr/local/opt/openssl")
       if(EXISTS "${_graft_ossl_dir}/include/openssl/ssl.h")
         set(OPENSSL_ROOT_DIR "${_graft_ossl_dir}")
         break()

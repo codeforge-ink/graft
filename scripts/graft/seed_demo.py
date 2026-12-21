@@ -139,8 +139,7 @@ def seed_iceberg_warehouse(graft_bin: str, iceberg_dir: str, reset: bool = False
         try:
             stmts = ["CREATE BRANCH seed;", "USE BRANCH seed;"]
             if need_products:
-                stmts.append(
-                    """
+                stmts.append("""
                     INSERT INTO products VALUES
                         (1, 'Mechanical Keyboard',        'peripheral', 149.0, 40),
                         (2, 'Noise-Canceling Headphones', 'audio',      249.0, 25),
@@ -150,11 +149,9 @@ def seed_iceberg_warehouse(graft_bin: str, iceberg_dir: str, reset: bool = False
                         (6, 'Standing Desk',              'office',     499.0, 12),
                         (7, 'Webcam 4K',                  'peripheral', 129.0, 35),
                         (8, 'Desk Lamp',                  'office',      59.0, 50);
-                    """
-                )
+                    """)
             if need_orders:
-                stmts.append(
-                    """
+                stmts.append("""
                     INSERT INTO orders VALUES
                         (101, 1, 'Alice', 2, 298.0, DATE '2026-12-01', 'US'),
                         (102, 2, 'Bob',   1, 249.0, DATE '2026-12-02', 'EU'),
@@ -162,8 +159,7 @@ def seed_iceberg_warehouse(graft_bin: str, iceberg_dir: str, reset: bool = False
                         (104, 1, 'Dave',  1, 149.0, DATE '2026-12-10', 'US'),
                         (105, 5, 'Eve',   1, 399.0, DATE '2026-12-12', 'EU'),
                         (106, 6, 'Frank', 2, 998.0, DATE '2026-12-15', 'AP');
-                    """
-                )
+                    """)
             stmts.append("COMMIT BRANCH 'seed demo warehouse';")
             stmts.append("PUSH BRANCH seed;")
 
@@ -205,8 +201,7 @@ def seed_postgres(pg_uri: str, reset: bool = False) -> None:
         if reset:
             conn.execute("DROP SCHEMA IF EXISTS crm CASCADE")
         conn.execute("CREATE SCHEMA IF NOT EXISTS crm")
-        conn.execute(
-            """
+        conn.execute("""
             CREATE TABLE IF NOT EXISTS crm.customers (
                 customer_id INTEGER PRIMARY KEY,
                 customer_name VARCHAR(64) NOT NULL,
@@ -214,13 +209,11 @@ def seed_postgres(pg_uri: str, reset: bool = False) -> None:
                 city VARCHAR(64) NOT NULL,
                 credit_limit DOUBLE PRECISION NOT NULL
             )
-            """
-        )
+            """)
         cnt = conn.execute("SELECT count(*) FROM crm.customers").fetchone()[0]
         if reset or cnt == 0:
             conn.execute("TRUNCATE TABLE crm.customers")
-            conn.execute(
-                """
+            conn.execute("""
                 INSERT INTO crm.customers (customer_id, customer_name, tier, city, credit_limit) VALUES
                     (1, 'Alice', 'vip',        'Shanghai',  50000.0),
                     (2, 'Bob',   'enterprise', 'Beijing',  120000.0),
@@ -228,8 +221,7 @@ def seed_postgres(pg_uri: str, reset: bool = False) -> None:
                     (4, 'Dave',  'pro',        'Hangzhou',  35000.0),
                     (5, 'Eve',   'enterprise', 'Singapore', 95000.0),
                     (6, 'Frank', 'vip',        'Tokyo',     80000.0)
-                """
-            )
+                """)
 
 
 def seed_mysql(host: str, port: int, user: str, password: str, database: str, reset: bool = False) -> None:
@@ -245,8 +237,7 @@ def seed_mysql(host: str, port: int, user: str, password: str, database: str, re
                 cur.execute(f"DROP DATABASE IF EXISTS `{database}`")
             cur.execute(f"CREATE DATABASE IF NOT EXISTS `{database}`")
             cur.execute(f"USE `{database}`")
-            cur.execute(
-                """
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS warehouses (
                     product_id INTEGER PRIMARY KEY,
                     warehouse_code VARCHAR(32) NOT NULL,
@@ -254,10 +245,8 @@ def seed_mysql(host: str, port: int, user: str, password: str, database: str, re
                     reorder_level INTEGER NOT NULL,
                     supplier VARCHAR(64) NOT NULL
                 )
-                """
-            )
-            cur.execute(
-                """
+                """)
+            cur.execute("""
                 CREATE TABLE IF NOT EXISTS shipments (
                     shipment_id INTEGER PRIMARY KEY,
                     order_id INTEGER NOT NULL,
@@ -265,13 +254,11 @@ def seed_mysql(host: str, port: int, user: str, password: str, database: str, re
                     tracking_status VARCHAR(32) NOT NULL,
                     ship_cost DOUBLE NOT NULL
                 )
-                """
-            )
+                """)
             cur.execute("SELECT count(*) FROM warehouses")
             if reset or cur.fetchone()[0] == 0:
                 cur.execute("TRUNCATE TABLE warehouses")
-                cur.execute(
-                    """
+                cur.execute("""
                     INSERT INTO warehouses VALUES
                         (1, 'WH-EAST',  40, 10, 'KeyTech Co'),
                         (2, 'WH-WEST',  25,  8, 'AudioLab Inc'),
@@ -281,13 +268,11 @@ def seed_mysql(host: str, port: int, user: str, password: str, database: str, re
                         (6, 'WH-NORTH', 12,  4, 'ErgoDesk Ltd'),
                         (7, 'WH-EAST',  35, 10, 'OptiCam'),
                         (8, 'WH-SOUTH', 50, 12, 'LuminaCo')
-                    """
-                )
+                    """)
             cur.execute("SELECT count(*) FROM shipments")
             if reset or cur.fetchone()[0] == 0:
                 cur.execute("TRUNCATE TABLE shipments")
-                cur.execute(
-                    """
+                cur.execute("""
                     INSERT INTO shipments VALUES
                         (5001, 101, 'SF-Express', 'delivered',  12.5),
                         (5002, 102, 'DHL',        'in_transit', 28.0),
@@ -295,8 +280,7 @@ def seed_mysql(host: str, port: int, user: str, password: str, database: str, re
                         (5004, 104, 'SF-Express', 'processing',  9.5),
                         (5005, 105, 'DHL',        'shipped',    35.0),
                         (5006, 106, 'UPS',        'in_transit', 42.0)
-                    """
-                )
+                    """)
     finally:
         conn.close()
 
