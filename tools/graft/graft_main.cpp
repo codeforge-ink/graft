@@ -79,12 +79,16 @@ static constexpr const char *ANSI_GREEN = "\x1b[32m";
 static constexpr const char *ANSI_CYAN = "\x1b[36m";
 static constexpr const char *ANSI_RED = "\x1b[31m";
 
+#ifndef GRAFT_VERSION_STRING
+#define GRAFT_VERSION_STRING "v0.1.0-dev"
+#endif
+
 void SignalHandler(int) {
 	g_stop_requested = 1;
 }
 
 void PrintUsage() {
-	std::cout << R"(Graft v0.1 — Git-style branches grafted onto any running database
+	std::cout << "Graft " << GRAFT_VERSION_STRING << R"( — Git-style branches grafted onto any running database
 
 Usage:
   graft [options]                    Start interactive SQL shell
@@ -671,7 +675,7 @@ int main(int argc, char **argv) {
 			PrintUsage();
 			return 0;
 		} else if (arg == "--version") {
-			std::cout << "Graft v0.1.0 (DuckDB 2.0 CoW Branching Engine)" << std::endl;
+			std::cout << "Graft " << GRAFT_VERSION_STRING << " (DuckDB 2.0 CoW Branching Engine)" << std::endl;
 			return 0;
 		} else if (arg == "-v" || arg == "--verbose") {
 			verbose = true;
@@ -800,19 +804,19 @@ int main(int argc, char **argv) {
 					if (!mount_schema.empty()) {
 						parsed.schema = mount_schema;
 					}
-					std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Mounted "
-					          << parsed.ToRedactedString() << " (" << mres->RowCount() << " tables, 0 rows copied)"
-					          << std::endl;
+					std::cout << Ansi(ANSI_CYAN) << "Graft " << GRAFT_VERSION_STRING << Ansi(ANSI_RESET)
+					          << " — Mounted " << parsed.ToRedactedString() << " (" << mres->RowCount()
+					          << " tables, 0 rows copied)" << std::endl;
 				}
 			} else if (!json_mode) {
-				std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Opened existing store '"
-				          << store_path << "' (branch: " << Ansi(ANSI_GREEN) << GetActiveBranchLabel(con)
-				          << Ansi(ANSI_RESET) << ")" << std::endl;
+				std::cout << Ansi(ANSI_CYAN) << "Graft " << GRAFT_VERSION_STRING << Ansi(ANSI_RESET)
+				          << " — Opened existing store '" << store_path << "' (branch: " << Ansi(ANSI_GREEN)
+				          << GetActiveBranchLabel(con) << Ansi(ANSI_RESET) << ")" << std::endl;
 			}
 		} else if (!json_mode) {
-			std::cout << Ansi(ANSI_CYAN) << "Graft v0.1" << Ansi(ANSI_RESET) << " — Opened store '" << store_path
-			          << "' (branch: " << Ansi(ANSI_GREEN) << GetActiveBranchLabel(con) << Ansi(ANSI_RESET) << ")"
-			          << std::endl;
+			std::cout << Ansi(ANSI_CYAN) << "Graft " << GRAFT_VERSION_STRING << Ansi(ANSI_RESET) << " — Opened store '"
+			          << store_path << "' (branch: " << Ansi(ANSI_GREEN) << GetActiveBranchLabel(con)
+			          << Ansi(ANSI_RESET) << ")" << std::endl;
 		}
 
 		// Apply sandbox after initial --mount and Iceberg directory allowlisting.

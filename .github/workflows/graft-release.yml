@@ -26,7 +26,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             artifact_name: linux-x86_64
             archive_ext: tar.gz
             graft_bin: build/release/graft
@@ -74,6 +74,7 @@ jobs:
         shell: bash
         env:
           MSYS_NO_PATHCONV: '1'
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'dev' }}
         run: |
           EXTRA_FLAGS=()
           if [ "${{ runner.os }}" = "macOS" ]; then
@@ -83,6 +84,7 @@ jobs:
           fi
           cmake -B build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DGRAFT_VERSION="${RELEASE_TAG}" \
             -DBUILD_UNITTESTS=OFF \
             -DBUILD_SHELL=ON \
             "${EXTRA_FLAGS[@]}"
@@ -90,10 +92,20 @@ jobs:
 
       - name: Smoke-test release binary
         shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag || 'dev' }}
         run: |
-          ./${{ matrix.graft_bin }} --version
+          VERSION_OUT="$(./${{ matrix.graft_bin }} --version)"
+          echo "$VERSION_OUT"
+          if [[ "$VERSION_OUT" != *"${RELEASE_TAG}"* ]]; then
+            echo "Expected --version output to contain '${RELEASE_TAG}'" >&2
+            exit 1
+          fi
           if [ "${{ runner.os }}" = "macOS" ]; then
             otool -L ./${{ matrix.graft_bin }}
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            ldd ./${{ matrix.graft_bin }}
+            readelf -V ./${{ matrix.graft_bin }} | grep -E "Name: GLIBC_" | sort -u
           fi
 
       - name: Package release archive
