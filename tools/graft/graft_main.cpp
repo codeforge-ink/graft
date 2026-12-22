@@ -80,7 +80,7 @@ static constexpr const char *ANSI_CYAN = "\x1b[36m";
 static constexpr const char *ANSI_RED = "\x1b[31m";
 
 #ifndef GRAFT_VERSION_STRING
-#define GRAFT_VERSION_STRING "v0.1.0-dev"
+#define GRAFT_VERSION_STRING "dev"
 #endif
 
 void SignalHandler(int) {
