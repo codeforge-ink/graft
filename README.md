@@ -1,10 +1,35 @@
 # Graft — Git-Style Branches Grafted Onto Any Running Database
 
 [![Graft CI](https://github.com/codeforge-ink/graft/actions/workflows/graft-ci.yml/badge.svg)](https://github.com/codeforge-ink/graft/actions/workflows/graft-ci.yml)
+[![Releases](https://img.shields.io/github/v/release/codeforge-ink/graft?include_prereleases&label=release)](https://github.com/codeforge-ink/graft/releases)
+[![Website](https://img.shields.io/badge/website-graft--db.web.app-111111)](https://graft-db.web.app)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 > **Zero migration. Zero database plugins. Zero writes to production.**  
 > Point Graft at any live database or lakehouse (**Apache Iceberg v1/v2 Local & REST Catalog**, **PostgreSQL**, and **MySQL 8.0** in v0.1) and get **millisecond Copy-on-Write branches, isolated DML & schema evolution, instant `DIFF`, 3-way `MERGE`, conflict-checked `EXPORT PATCH` / `PUSH BRANCH`, and drop-in wire proxies** for `psql`, `mysql` CLI, `psycopg`, `pymysql`, `mysql-connector-python`, and AI Agents.
+
+**[Website & Interactive Demo](https://graft-db.web.app)** · **[Prebuilt Releases](https://github.com/codeforge-ink/graft/releases)** · **[Architecture Docs](docs/architecture.md)** · **[Discussions](https://github.com/codeforge-ink/graft/discussions)**
+
+---
+
+## Install (v0.1 Alpha Preview)
+
+**macOS (Apple Silicon `arm64`) & Linux (`x86_64`):**
+```bash
+curl -fsSL https://graft-db.web.app/install.sh | sh
+```
+
+**Windows (`x86_64` PowerShell):**
+```powershell
+irm https://graft-db.web.app/install.ps1 | iex
+```
+
+Verify installation:
+```bash
+graft --version
+```
+
+Prebuilt archives and `SHA256SUMS.txt` are also available on [GitHub Releases](https://github.com/codeforge-ink/graft/releases). For other architectures (e.g., Linux `arm64` or macOS `x86_64`), see [Quick Build](#quick-build).
 
 ---
 
@@ -48,14 +73,14 @@
 
 ## Quickstart 1: Zero-Dependency 30-Second Apache Iceberg Demo
 
-No external PostgreSQL or MySQL server required—only the compiled `graft` binary and Python 3:
+No external PostgreSQL or MySQL server required—only the `graft` binary and Python 3 (with `scripts/graft/seed_demo.py` from this repo):
 
 ```bash
 # 1. Seed local Apache Iceberg v2 tables (./demo_iceberg/retail/{products,orders})
 python scripts/graft/seed_demo.py --iceberg-only
 
 # 2. Mount the Iceberg warehouse in Graft (0 rows copied!)
-./build/reldebug/graft --mount "iceberg://./demo_iceberg?schema=retail" --store demo.graft
+graft --mount "iceberg://./demo_iceberg?schema=retail" --store demo.graft
 ```
 
 ```sql
@@ -100,7 +125,7 @@ python scripts/graft/seed_demo.py
 Mount all three engines in one Graft store and run cross-engine, cross-branch SQL:
 
 ```bash
-./build/reldebug/graft --store federated.graft -c "
+graft --store federated.graft -c "
   MOUNT 'postgres://postgres:graft@127.0.0.1:5432/demo?schema=crm';
   MOUNT 'mysql://root:graft@127.0.0.1:3307/inventory';
   MOUNT 'iceberg://./demo_iceberg?schema=retail';
@@ -124,7 +149,7 @@ Mount all three engines in one Graft store and run cross-engine, cross-branch SQ
 
 **PostgreSQL Wire v3 (`psql` & `psycopg`):**
 ```bash
-./build/reldebug/graft serve \
+graft serve \
   --protocol pg \
   --mount "postgres://postgres:graft@127.0.0.1:5432/demo?schema=crm" \
   --store demo_pg.graft \
@@ -151,7 +176,7 @@ with psycopg.connect(
 
 **MySQL Wire v10 (`mysql` CLI, `pymysql`, & `mysql-connector-python`):**
 ```bash
-./build/reldebug/graft serve \
+graft serve \
   --protocol mysql \
   --mount "mysql://root:graft@127.0.0.1:3307/inventory" \
   --store demo_mysql.graft \
@@ -218,6 +243,16 @@ conn.close()
 | | `SELECT * FROM merge_conflicts()` | Inspect unresolved conflicts from the last `MERGE BRANCH` |
 | **Safe Write-Back** | `EXPORT PATCH FROM <base> TO <target> [TABLE '<tbl>']` | Generate idempotent, conflict-guarded SQL patch |
 | | `PUSH BRANCH <ref> [TO '<uri>'] [TABLE '<tbl>']` | Atomic conflict-checked write-back with automatic rollback on drift |
+
+---
+
+## Current Status & Limitations (v0.1-alpha)
+
+Graft is currently in **Alpha preview** — ready for local development, migration dry-runs, AI agent sandboxes, and early community feedback, and not yet recommended for unsupervised production write-back:
+
+- **Prebuilt binaries**: Currently published for **Linux `x86_64`**, **macOS `arm64`**, and **Windows `x86_64`**. Other targets (such as Linux `arm64` and macOS `x86_64`) can be built from source below.
+- **GUI catalog reflection**: Wire proxies target CLI and driver clients (`psql`, `psycopg`, `mysql`, `pymysql`, `mysql-connector-python`); full metadata reflection for GUI tools (DBeaver, DataGrip, pgAdmin) and logical replication CDC sync are planned for `v0.2`.
+- **Feedback welcome**: Please report issues or share use cases in [GitHub Issues](https://github.com/codeforge-ink/graft/issues) and [Discussions](https://github.com/codeforge-ink/graft/discussions).
 
 ---
 
