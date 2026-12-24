@@ -7,7 +7,7 @@ MySQL 8.0 Integration Test for Graft:
    multi-session isolation, SHOW FULL TABLES, SHOW COLUMNS, DIFF, EXPORT PATCH) against `graft serve`.
 3. Tests real `mysql-connector-python` (both text queries AND `prepared=True` Binary Protocol
    COM_STMT_PREPARE / COM_STMT_EXECUTE) against `graft serve`.
-4. Smoke-tests `tools/graft/mcp_server.py` against a MySQL-mounted Graft store.
+4. Smoke-tests native `graft mcp` against a MySQL-mounted Graft store.
 """
 
 import json
@@ -516,10 +516,8 @@ def main() -> int:
             ]
             mcp_proc = subprocess.run(
                 [
-                    sys.executable,
-                    "tools/graft/mcp_server.py",
-                    "--graft",
                     graft_bin,
+                    "mcp",
                     "--mount",
                     mount_uri,
                     "--store",
@@ -538,7 +536,7 @@ def main() -> int:
             assert not resps[3]["result"]["isError"]
             patch_txt = resps[3]["result"]["content"][0]["text"]
             assert "START TRANSACTION;" in patch_txt and "`shop`.`products`" in patch_txt, patch_txt
-            print("[PASS] Graft MCP Server with MySQL 8.0 URI (branch, query, MySQL EXPORT PATCH)!")
+            print("[PASS] Native `graft mcp` with MySQL 8.0 URI (branch, query, MySQL EXPORT PATCH)!")
         finally:
             mock_srv.stop()
 

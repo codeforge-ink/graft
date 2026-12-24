@@ -84,6 +84,8 @@ public:
 	void RecvExact(void *data, idx_t len);
 	//! Returns false on clean EOF before any byte was read; throws IOException on socket errors or truncation.
 	bool TryRecvExact(void *data, idx_t len);
+	//! Reads up to max_len bytes; returns 0 on clean EOF or cancellation, throws IOException on socket errors.
+	idx_t TryRecvSome(void *data, idx_t max_len);
 
 protected:
 	atomic<intptr_t> fd;

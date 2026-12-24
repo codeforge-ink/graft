@@ -214,10 +214,8 @@ def main() -> int:
             ]
             mcp_proc = subprocess.run(
                 [
-                    sys.executable,
-                    "tools/graft/mcp_server.py",
-                    "--graft",
                     graft_bin,
+                    "mcp",
                     "--mount",
                     TEST_PG_URI,
                     "--store",
@@ -232,11 +230,13 @@ def main() -> int:
             resps = [json.loads(line) for line in mcp_proc.stdout.strip().splitlines() if line.strip()]
             assert len(resps) == 5, f"Expected 5 MCP responses, got {len(resps)}"
             assert resps[0]["result"]["serverInfo"]["name"] == "graft-mcp"
-            assert len(resps[1]["result"]["tools"]) == 6
+            assert len(resps[1]["result"]["tools"]) == 11
             assert not resps[2]["result"]["isError"]
             assert not resps[3]["result"]["isError"]
             assert "MODIFIED" in resps[4]["result"]["content"][0]["text"]
-            print("[PASS] Graft MCP Server (initialize, tools/list, create_branch, isolated query, fast DIFF)!")
+            print(
+                "[PASS] Native `graft mcp` Server (initialize, tools/list, create_branch, isolated query, fast DIFF)!"
+            )
         finally:
             teardown_isolated_schema()
 

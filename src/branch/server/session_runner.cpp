@@ -349,6 +349,21 @@ unique_ptr<QueryResult> GraftSessionRunner::ExecuteQuery(GraftSessionState &sess
 	return res;
 }
 
+void GraftSessionRunner::ExecuteReadCallback(GraftSessionState &session,
+                                             const std::function<void(ClientContext &)> &callback) {
+	std::shared_lock<std::shared_mutex> guard(exec_lock);
+	if (!session.con.context) {
+		throw InternalException("Session context is not initialized");
+	}
+	if (session.con.context->client_data) {
+		session.con.context->client_data->session_branch = session.session_branch;
+		if (sandbox_mode) {
+			session.con.context->client_data->graft_sandbox_mode = true;
+		}
+	}
+	callback(*session.con.context);
+}
+
 unique_ptr<PreparedStatement> GraftSessionRunner::Prepare(GraftSessionState &session, const string &sql) {
 	bool change_branch = MayChangeBranchState(sql);
 	bool exclusive = change_branch || MayMutateActiveBranch(sql);

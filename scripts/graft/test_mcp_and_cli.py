@@ -2,14 +2,16 @@
 """
 Acceptance & regression tests for Graft CLI flags (--version, --json, --protocol,
 non-loopback bind guard, --allow-unauthenticated, --auth-token, --sandbox),
-.graft_creds credential redaction & multi-process persistence, and mcp_server.py
-JSON-RPC 2.0 protocol + error codes (-32700, -32600, -32602).
+.graft_creds credential redaction & multi-process persistence, and native `graft mcp`
+(Stdio & Streamable HTTP) JSON-RPC 2.0 protocol + error codes (-32700, -32600, -32602).
 Zero third-party Python dependencies.
 """
 
+import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -398,11 +400,10 @@ def main():
         assert p2_json["ok"] is True and p2_json["rows"][0][5] == "PUSHED", p2_json
         print("[PASS] 4. GRAFT_MOUNT_URI + .graft_creds multi-process PUSH BRANCH and catalog redaction verified")
 
-        # 6. mcp_server.py JSON-RPC 2.0 tests (-32700, -32600, -32602, tools/list, graft_query, sandbox)
-        mcp_script = os.path.abspath(os.path.join("tools", "graft", "mcp_server.py"))
+        # 6. Native `graft mcp` JSON-RPC 2.0 tests (-32700, -32600, -32602, tools/list, graft_query, sandbox)
         mcp_store = os.path.join(tmp, "mcp.graft")
         mcp_proc = subprocess.Popen(
-            [sys.executable, mcp_script, "--graft", graft_bin, "--mount", local_uri, "--store", mcp_store],
+            [graft_bin, "mcp", "--mount", local_uri, "--store", mcp_store],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -415,7 +416,7 @@ def main():
             mcp_proc.stdin.write(line_str + "\n")
             mcp_proc.stdin.flush()
             resp_line = mcp_proc.stdout.readline()
-            assert resp_line, "EOF from mcp_server.py"
+            assert resp_line, "EOF from graft mcp"
             return json.loads(resp_line)
 
         # -32700 Parse error
@@ -571,9 +572,365 @@ def main():
         )
         assert sb_mcp_r["result"]["isError"] is True, sb_mcp_r
         print(
-            "[PASS] 5. mcp_server.py JSON-RPC errors (-32700/-32600/-32602),"
+            "[PASS] 5. Native `graft mcp` JSON-RPC errors (-32700/-32600/-32602),"
             " tools/list, graft_query, and sandbox verified"
         )
+
+        # Close first MCP process before opening additional native MCP servers.
+        mcp_proc.stdin.close()
+        mcp_proc.wait(timeout=5)
+        mcp_proc = None
+
+        # 7. Pre-store validation for `graft mcp` (--transport & non-loopback HTTP bind guard).
+        no_store_tr = os.path.join(tmp, "should_not_exist_mcp_tr.graft")
+        bad_tr = run_cli(graft_bin, ["mcp", "--store", no_store_tr, "--transport", "bogus"])
+        assert bad_tr.returncode != 0
+        assert not os.path.exists(no_store_tr), "Invalid --transport created store prematurely!"
+
+        no_store_http = os.path.join(tmp, "should_not_exist_mcp_http.graft")
+        refused_http = run_cli(
+            graft_bin, ["mcp", "--store", no_store_http, "--transport", "http", "--listen", "0.0.0.0:0"]
+        )
+        assert refused_http.returncode != 0
+        assert "non-loopback" in refused_http.stderr.lower() or "refusing" in refused_http.stderr.lower()
+        assert not os.path.exists(no_store_http), "Unauthenticated non-loopback MCP HTTP created store prematurely!"
+        print("[PASS] 6. Pre-store `graft mcp` --transport and non-loopback HTTP auth guard verified")
+
+        # 8. Native `graft mcp --transport stdio` (all 11 tools, persistent session, dry-run push).
+        native_mcp_store = os.path.join(tmp, "native_mcp.graft")
+        native_proc = subprocess.Popen(
+            [graft_bin, "mcp", "--store", native_mcp_store, "--mount", local_uri],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+
+            def native_rpc(obj):
+                native_proc.stdin.write(json.dumps(obj) + "\n")
+                native_proc.stdin.flush()
+                line = native_proc.stdout.readline()
+                assert line, "EOF from native graft mcp"
+                return json.loads(line)
+
+            init_n = native_rpc(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}
+            )
+            assert init_n["result"]["protocolVersion"] == "2025-03-26", init_n
+            assert init_n["result"]["serverInfo"]["name"] == "graft-mcp", init_n
+
+            tools_n = native_rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            all_names = {t["name"] for t in tools_n["result"]["tools"]}
+            assert {
+                "graft_list_branches",
+                "graft_create_branch",
+                "graft_query",
+                "graft_schema",
+                "graft_branch_log",
+                "graft_reset_branch",
+                "graft_diff",
+                "graft_export_patch",
+                "graft_merge",
+                "graft_merge_conflicts",
+                "graft_dry_run_push",
+            } <= all_names, all_names
+
+            # Create two conflicting branches, inspect schema, log, reset, merge conflicts, dry-run push.
+            for bname in ("b_one", "b_two"):
+                r = native_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "graft_create_branch",
+                            "arguments": {"branch_name": bname, "from_branch": "main"},
+                        },
+                    }
+                )
+                assert not r["result"]["isError"], r
+
+            q1 = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "graft_query",
+                        "arguments": {
+                            "branch": "b_one",
+                            "sql": "UPDATE products SET price = 66.0 WHERE id = 2; ALTER TABLE products ADD COLUMN tag VARCHAR DEFAULT 'v1';",
+                            "commit_message": "b1 v1",
+                        },
+                    },
+                }
+            )
+            assert not q1["result"]["isError"], q1
+            c1_id = json.loads(q1["result"]["content"][0]["text"])["rows"][0][0]
+
+            # graft_schema shows 4 columns on b_one and 3 columns on main.
+            sch_b1 = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 5,
+                    "method": "tools/call",
+                    "params": {"name": "graft_schema", "arguments": {"branch": "b_one", "table_name": "products"}},
+                }
+            )
+            sch_b1_p = json.loads(sch_b1["result"]["content"][0]["text"])
+            assert sch_b1_p["ok"] is True and len(sch_b1_p["tables"][0]["columns"]) == 4, sch_b1_p
+
+            sch_m = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {"name": "graft_schema", "arguments": {"branch": "main", "table_name": "products"}},
+                }
+            )
+            sch_m_p = json.loads(sch_m["result"]["content"][0]["text"])
+            assert sch_m_p["ok"] is True and len(sch_m_p["tables"][0]["columns"]) == 3, sch_m_p
+
+            # Extra commit -> graft_branch_log -> graft_reset_branch back to c1_id.
+            q1b = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 7,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "graft_query",
+                        "arguments": {
+                            "branch": "b_one",
+                            "sql": "UPDATE products SET price = 777.0 WHERE id = 1;",
+                            "commit_message": "b1 revert me",
+                        },
+                    },
+                }
+            )
+            assert not q1b["result"]["isError"], q1b
+
+            log_r = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {"name": "graft_branch_log", "arguments": {"branch": "b_one", "limit": 2}},
+                }
+            )
+            log_p = json.loads(log_r["result"]["content"][0]["text"])
+            assert log_p["ok"] is True and log_p["row_count"] == 2, log_p
+
+            rst_r = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "graft_reset_branch",
+                        "arguments": {"branch_name": "b_one", "commit_id": c1_id},
+                    },
+                }
+            )
+            assert not rst_r["result"]["isError"], rst_r
+
+            # graft_dry_run_push (READY, 0 upstream writes).
+            dr_r = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {"name": "graft_dry_run_push", "arguments": {"branch": "b_one"}},
+                }
+            )
+            dr_p = json.loads(dr_r["result"]["content"][0]["text"])
+            assert dr_p["ok"] is True and dr_p["dry_run"] is True and dr_p["upstream_writes"] == 0, dr_p
+            assert dr_p["can_push"] is True and dr_p["tables"][0]["status"] == "READY", dr_p
+
+            # Conflicting merge + stateful graft_merge_conflicts in same process.
+            q2 = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "graft_query",
+                        "arguments": {
+                            "branch": "b_two",
+                            "sql": "UPDATE products SET price = 77.0 WHERE id = 2;",
+                            "commit_message": "b2 conflict",
+                        },
+                    },
+                }
+            )
+            assert not q2["result"]["isError"], q2
+
+            m_r = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "graft_merge",
+                        "arguments": {"target_branch": "b_one", "source_branch": "b_two", "strategy": "abort"},
+                    },
+                }
+            )
+            m_p = json.loads(m_r["result"]["content"][0]["text"])
+            assert m_p["ok"] is True and m_p["rows"][0][6] == "CONFLICT", m_p
+
+            mc_r = native_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 13,
+                    "method": "tools/call",
+                    "params": {"name": "graft_merge_conflicts", "arguments": {}},
+                }
+            )
+            mc_p = json.loads(mc_r["result"]["content"][0]["text"])
+            assert mc_p["ok"] is True and mc_p["row_count"] == 1 and mc_p["rows"][0][1] == '["2"]', mc_p
+        finally:
+            try:
+                native_proc.stdin.close()
+            except Exception:
+                pass
+            native_proc.terminate()
+            try:
+                native_proc.wait(timeout=5)
+            except Exception:
+                native_proc.kill()
+        print("[PASS] 7. Native `graft mcp` Stdio (all 11 tools, stateful conflicts, dry-run push) verified")
+
+        # 9. Native `graft mcp --transport http` Streamable HTTP E2E (Bearer auth, Mcp-Session-Id, DELETE).
+        http_proc = subprocess.Popen(
+            [
+                graft_bin,
+                "mcp",
+                "--transport",
+                "http",
+                "--listen",
+                "127.0.0.1:0",
+                "--store",
+                native_mcp_store,
+                "--auth-token",
+                "http-secret-tok",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        try:
+            http_port = None
+            deadline = time.time() + 10
+            seen_lines = []
+            while time.time() < deadline:
+                if http_proc.poll() is not None:
+                    rem_out, rem_err = http_proc.communicate(timeout=2)
+                    raise AssertionError(
+                        f"graft mcp --transport http exited early: {''.join(seen_lines)}{rem_out}\nERR:{rem_err}"
+                    )
+                line = http_proc.stdout.readline()
+                if line:
+                    seen_lines.append(line)
+                    m = re.search(r"http://127\.0\.0\.1:(\d+)/mcp", line)
+                    if m:
+                        http_port = int(m.group(1))
+                        break
+                else:
+                    time.sleep(0.05)
+            assert http_port is not None, f"Failed to detect MCP HTTP port: {''.join(seen_lines)}"
+
+            conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=10)
+            conn.request("GET", "/health")
+            hresp = conn.getresponse()
+            hbody = json.loads(hresp.read().decode("utf-8"))
+            assert hresp.status == 200 and hbody["status"] == "ok", (hresp.status, hbody)
+
+            # Unauthenticated POST -> 401
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}),
+                headers={"Content-Type": "application/json"},
+            )
+            r401 = conn.getresponse()
+            r401.read()
+            assert r401.status == 401, r401.status
+            conn.close()
+
+            conn = http.client.HTTPConnection("127.0.0.1", http_port, timeout=10)
+            auth_headers = {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "Authorization": "Bearer http-secret-tok",
+            }
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
+                headers=auth_headers,
+            )
+            rinit = conn.getresponse()
+            init_body = json.loads(rinit.read().decode("utf-8"))
+            sid = rinit.getheader("Mcp-Session-Id")
+            assert rinit.status == 200 and sid and init_body["result"]["serverInfo"]["name"] == "graft-mcp"
+
+            sid_headers = dict(auth_headers)
+            sid_headers["Mcp-Session-Id"] = sid
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                headers=sid_headers,
+            )
+            rnotif = conn.getresponse()
+            rnotif.read()
+            assert rnotif.status == 202, rnotif.status
+
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {"name": "graft_schema", "arguments": {"branch": "b_one"}},
+                    }
+                ),
+                headers=sid_headers,
+            )
+            rsch = conn.getresponse()
+            sch_rpc = json.loads(rsch.read().decode("utf-8"))
+            sch_data = json.loads(sch_rpc["result"]["content"][0]["text"])
+            assert rsch.status == 200 and sch_data["ok"] is True and sch_data["table_count"] == 1
+
+            conn.request("DELETE", "/mcp", headers=sid_headers)
+            rdel = conn.getresponse()
+            rdel.read()
+            assert rdel.status == 200, rdel.status
+
+            conn.request(
+                "POST",
+                "/mcp",
+                body=json.dumps({"jsonrpc": "2.0", "id": 3, "method": "ping"}),
+                headers=sid_headers,
+            )
+            rgone = conn.getresponse()
+            rgone.read()
+            assert rgone.status == 404, rgone.status
+            conn.close()
+        finally:
+            http_proc.terminate()
+            try:
+                http_proc.wait(timeout=5)
+            except Exception:
+                http_proc.kill()
+        print("[PASS] 8. Native `graft mcp --transport http` Streamable HTTP (auth, sessions, DELETE) verified")
 
         print("\nALL GRAFT MCP AND CLI ACCEPTANCE TESTS PASSED!")
     finally:

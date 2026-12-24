@@ -10,7 +10,7 @@ flowchart TD
         CLI["graft CLI (PrettyCompact REPL & --json mode)"]
         WirePG["graft serve --protocol pg (PG Wire v3: psql / psycopg)"]
         WireMySQL["graft serve --protocol mysql (MySQL Wire v10: mysql / pymysql)"]
-        MCP["tools/graft/mcp_server.py (Stdio JSON-RPC 2.0 MCP Server)"]
+        MCP["graft mcp (Built-in Stdio & Streamable HTTP MCP Server)"]
     end
 
     subgraph Session["Multi-Session Branch Coordinator (src/branch/server/)"]
@@ -42,8 +42,8 @@ flowchart TD
     CLI --> PEG
     WirePG --> Runner
     WireMySQL --> Runner
+    MCP --> Runner
     Runner --> PEG
-    MCP --> CLI
     PEG --> Scan & DML & DiffMerge
     Scan --> Pool & Iceberg
     Pool -->|"Read-only SELECT (pushdown)"| Upstream
@@ -57,7 +57,7 @@ flowchart TD
 1. **Ingress & Session Isolation**
    - Direct CLI invocations run against a local DuckDB `DatabaseInstance` backed by a persistent single-file store (default `./graft.db`).
    - Wire proxy connections (`graft serve`) are managed by `GraftWireServerBase` and scheduled through `GraftSessionRunner`, which pins each client session to a requested branch (via PG startup options `-c branch=...` or MySQL database syntax `db/branch` / `db@branch`).
-   - AI Agent requests arrive over Stdio JSON-RPC 2.0 at `tools/graft/mcp_server.py`, which invokes the `graft` binary with `--sandbox --json`.
+   - AI Agent requests arrive via the built-in `graft mcp` subcommand (Stdio or Streamable HTTP `2025-03-26`), running in-process through `GraftMcpEngine` and `GraftSessionRunner` in `--sandbox` mode by default with persistent connection/cache reuse.
 2. **Parsing & Planning**
    - Graft extends DuckDB 2.0's PEG parser (`src/parser/peg/grammar/statements/branch.gram`) with native branching, mounting, diff/merge, and push statements, as well as `AT (BRANCH => ...)` and `AT (COMMIT => ...)` table time-travel clauses.
    - During binding, live mounted tables are identified by catalog tags (`graft_overlay`). Reads bind to Graft's Merge-on-Read table function; `INSERT`, `UPDATE`, and `DELETE` bind to Graft's DML intercept operators.
@@ -68,7 +68,7 @@ flowchart TD
    - `CREATE BRANCH` and `COMMIT BRANCH` seal immutable CoW metadata/data blocks and update the `BranchSuperblock` Commit DAG atomically inside the single store file.
    - `DIFF` compares only per-PK delta logs across two resolved catalogs (`O(|Delta|)` without scanning unchanged upstream rows).
    - `MERGE BRANCH` computes the Lowest Common Ancestor (LCA) in the Commit DAG, performs a PK-keyed 3-way merge, and seals a 2-parent merge commit.
-   - `EXPORT PATCH` and `PUSH BRANCH` generate or execute OCC-guarded changes against the upstream database or Iceberg catalog, verifying live base-row hashes or snapshot IDs before committing.
+   - `EXPORT PATCH`, read-only `dry_run_push_branch`, and `PUSH BRANCH` preflight, generate, or execute OCC-guarded changes against the upstream database or Iceberg catalog, verifying live base-row hashes or snapshot IDs before committing.
 
 ## Repository Module Map
 
@@ -77,18 +77,17 @@ flowchart TD
 | `src/branch/branch_types.cpp`, `src/include/duckdb/branch/branch_types.hpp` | `BranchSuperblock`, `BranchRef`, `CommitEntry`, `GraftContextDiagnosticsState`, `GraftCredentialCache` (encrypted `.graft_creds` sidecar), and `SafeParse*` numeric parsers |
 | `src/branch/branch_manager.cpp`, `src/include/duckdb/branch/branch_manager.hpp` | `BranchManager`: CoW checkpoint hooks, branch CRUD, LCA traversal, LRU read-only snapshot `DuckCatalog` cache, and Mark-and-Sweep GC |
 | `src/branch/branch_functions.cpp` | SQL table functions (`SHOW BRANCHES`, `SHOW BRANCH LOG`, `VACUUM BRANCHES`, branch helpers) |
-| `src/branch/branch_diff_merge.cpp` | Delta-only `DIFF`, LCA 3-way `MERGE`, `merge_conflicts()`, OCC `EXPORT PATCH`, and atomic `PUSH BRANCH` |
+| `src/branch/branch_diff_merge.cpp` | Delta-only `DIFF`, LCA 3-way `MERGE`, `merge_conflicts()`, OCC `EXPORT PATCH`, read-only `dry_run_push_branch`, and atomic `PUSH BRANCH` |
 | `src/branch/pg_overlay/` | Overlay catalog management (`MOUNT`, `FREEZE TABLE`, `set_table_key`, `SHOW MOUNTED TABLES`), vectorized Merge-on-Read scanner (`pg_overlay_scan.cpp`), and DML interceptor (`pg_overlay_dml.cpp`) |
 | `src/branch/upstream/` | Engine-agnostic `UpstreamClient`, `UpstreamDialect`, `UpstreamFactory`, `OverlayValueCodec`, and `UpstreamConnectionPool` |
 | `src/branch/pg_wire/` | Native zero-dependency PostgreSQL Wire v3 client & codec |
 | `src/branch/mysql_wire/` | Native zero-dependency MySQL 8.0 Wire v10 client & codec |
 | `src/branch/iceberg/` | Native Apache Iceberg v1/v2 engine: Avro OCF codec, URI/path resolution, Local & REST/HTTPS catalog client, metadata/manifest parser, Parquet scan engine with `field_id` evolution & v2 deletes, and atomic OCC commit writer |
-| `src/branch/server/` | `GraftWireServerBase`, `GraftSessionRunner`, PostgreSQL Wire v3 server (`pg_wire_server.cpp`), and MySQL 8.0 Wire v10 server (`mysql_wire_server.cpp`, codec & result encoder) |
+| `src/branch/server/` | `GraftWireServerBase`, `GraftSessionRunner`, PostgreSQL Wire v3 server (`pg_wire_server.cpp`), MySQL 8.0 Wire v10 server (`mysql_wire_server.cpp`, codec & result encoder), and native MCP server (`mcp_server.cpp`, `mcp_http_server.cpp`) |
 | `src/branch/net/` | Cross-platform RAII `TcpSocket` with OpenSSL 3 (POSIX) and native SChannel (Windows) TLS |
 | `src/parser/peg/grammar/statements/branch.gram` | Native PEG grammar rules for Graft branch/mount/diff/merge/push SQL syntax |
 | `src/storage/`, `src/include/duckdb/storage/storage_info.hpp` | `DatabaseHeader` `GRAFTCOW` magic, `branch_root_meta_block`, checkpoint integration, and block reclamation |
-| `tools/graft/graft_main.cpp` | `graft` CLI shell (ClickHouse-style PrettyCompact output, `--json`, `--sandbox`, `graft serve`) |
-| `tools/graft/mcp_server.py` | Zero-dependency Stdio JSON-RPC 2.0 MCP server for AI agents |
+| `tools/graft/graft_main.cpp` | `graft` CLI shell (ClickHouse-style PrettyCompact output, `--json`, `--sandbox`, `graft serve`, `graft mcp`) |
 | `scripts/graft/` | Demo seeders, end-to-end integration tests, and reproducible performance benchmarks |
 | `test/sql/branch/`, `test/api/test_*` | Sqllogictest SQL suites and Catch2 C++ API test suites |
 

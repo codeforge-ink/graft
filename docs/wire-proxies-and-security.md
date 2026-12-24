@@ -50,7 +50,7 @@ DuckDB's storage file tracks one active writable branch at a time, while multipl
 
 ### `--sandbox` Mode
 
-When `--sandbox` is enabled (in CLI, `graft serve`, or by default in `mcp_server.py`), Graft locks down every session:
+When `--sandbox` is enabled (in CLI, `graft serve`, or by default in `graft mcp`), Graft locks down every session:
 
 - Sets DuckDB `enable_external_access = false` and `lock_configuration = true`.
 - Blocks `MOUNT`, `PUSH BRANCH`, `COPY ... TO`, and `EXPORT DATABASE` at execution/binding guardrails.
@@ -68,18 +68,27 @@ Graft never persists cleartext upstream passwords or OAuth tokens into DuckDB ca
 
 Numeric wire/config/metadata parsing in `src/branch/**` avoids `std::stoi`/`stoll`/`stod` in favor of `SafeParseInt64`, `SafeParseInt32`, `SafeParseUint32`, `SafeParseUint16`, and `SafeParseDouble` (using `std::from_chars` / strict bounds checks that throw `InvalidInputException`).
 
-## AI Agent MCP Server Internals (`tools/graft/mcp_server.py`)
+## Native AI Agent MCP Server Internals (`graft mcp`)
 
-`tools/graft/mcp_server.py` is a zero-dependency Python 3 Stdio JSON-RPC 2.0 server:
+Graft embeds an in-process Model Context Protocol (MCP) server directly in `src/branch/server/mcp_server.cpp` and `src/branch/server/mcp_http_server.cpp`, launched via `graft mcp`:
 
-- **Execution bridge (`GraftRunner`)**: Invokes the compiled `graft` binary with `--store <path> --json --sandbox -c <sql>` (passing `GRAFT_MOUNT_URI` via environment rather than CLI argv) and returns structured JSON responses without ANSI formatting or REPL banners.
-- **Exposed tools**:
+- **Zero cold-start persistent runtime (`GraftMcpEngine`)**: Runs inside the single `graft` process and executes all tools through `GraftSessionRunner`, reusing the open `.graft` store, `UpstreamConnectionPool`, Iceberg `ObjectCache`, and per-session `GraftContextDiagnosticsState` (so `graft_merge_conflicts` persists seamlessly after `graft_merge`).
+- **Dual transports**:
+  - **Stdio (`--transport stdio`, default)**: Line-delimited JSON-RPC 2.0 on `stdin`/`stdout` (single persistent session, all diagnostic logs directed to `stderr`, never polluting `stdout`).
+  - **Streamable HTTP (`--transport http`, MCP `2025-03-26`)**: Built on `GraftWireServerBase`, serving `POST /mcp` (JSON and `text/event-stream` SSE responses, `202 Accepted` for notifications, JSON-RPC batch arrays, `Content-Length` & `Transfer-Encoding: chunked`), `DELETE /mcp` session termination, `GET /health`, stateful `Mcp-Session-Id` tracking with bounded LRU eviction, constant-time `Authorization: Bearer` checks, non-loopback bind guard, and `Origin` DNS-rebinding protection.
+- **Default sandbox**: `--sandbox` is enabled automatically in `graft mcp` (use `--no-sandbox` to disable). `graft_dry_run_push` runs strictly read-only OCC preflight checks against already-mounted upstreams (zero upstream writes) while blocking arbitrary `target_uri` overrides in sandbox mode.
+- **Exposed tools (11)**:
   - `graft_list_branches` — lists all CoW branches and HEAD commits.
   - `graft_create_branch` — creates an O(1) branch from the active or specified parent branch.
   - `graft_query` — executes SQL (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `ALTER TABLE`) inside a chosen branch with zero upstream writes.
+  - `graft_schema` — inspects tables, columns, primary keys, and redacted mount metadata on any branch without scanning upstream rows.
+  - `graft_branch_log` — inspects the Commit DAG history of a branch with optional `limit`.
+  - `graft_reset_branch` — rewinds a branch HEAD pointer to an earlier commit ID.
   - `graft_diff` — runs fast delta-only `DIFF` between two branches/commits.
   - `graft_export_patch` — exports an OCC-guarded SQL patch for human review.
   - `graft_merge` — runs LCA-based 3-way merge (`abort` / `ours` / `theirs`).
+  - `graft_merge_conflicts` — inspects unresolved or auto-resolved 3-way conflicts recorded by the last `graft_merge` in the session.
+  - `graft_dry_run_push` — runs a read-only OCC drift preflight check against live upstream PostgreSQL, MySQL, or Apache Iceberg (0 upstream writes).
 
 ---
 
@@ -136,6 +145,7 @@ Verify the binary:
 ./build/reldebug/test/unittest "[graft_perf]"
 ./build/reldebug/test/unittest "[graft_concurrency]"
 ./build/reldebug/test/unittest "[graft_tls]"
+./build/reldebug/test/unittest "[graft_mcp]"
 
 # Core DuckDB regression smoke check (storage WAL, catalog, alter)
 ./build/reldebug/test/unittest "test/sql/storage/wal/*,test/sql/catalog/*,test/sql/alter/*"

@@ -38,6 +38,7 @@
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
+#include "yyjson.hpp"
 
 #include <algorithm>
 #include <set>
@@ -1641,47 +1642,52 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 }
 
 //===--------------------------------------------------------------------===//
-// PUSH BRANCH <branch_ref> [TO '<conn_str>'] [TABLE '<tbl>']
+// Shared Push Work Planning (used by PUSH BRANCH and DRY RUN PUSH)
 //===--------------------------------------------------------------------===//
-vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientContext &context, const string &branch_ref,
-                                                                     const string &write_conn_override,
-                                                                     const string &table_filter) {
-	if (context.client_data && context.client_data->graft_sandbox_mode) {
-		throw PermissionException("PUSH BRANCH is disabled in Graft sandbox mode");
-	}
+namespace {
+
+enum class PlannedDmlKind : uint8_t { INSERT, UPDATE, DELETE_ROW };
+
+struct PlannedDdlCol {
+	string col_name;
+	string sql;
+};
+
+struct PlannedDmlOp {
+	PlannedDmlKind kind;
+	string pk;
+	string orig_base_hash;
+	string pk_where;
+	unordered_map<string, Value> row_vals;
+};
+
+struct PushWorkItem {
+	string table_name;
+	PgOverlayTableConfig cfg;
+	optional_ptr<DuckTableEntry> table;
+	vector<PlannedDdlCol> ddl_cols;
+	vector<string> active_cols;
+	vector<PlannedDmlOp> dml_ops;
+};
+
+struct PushWorkPlan {
+	ResolvedRefCatalog target_cat;
+	vector<string> conn_order;
+	unordered_map<string, vector<PushWorkItem>> groups;
+};
+
+static PushWorkPlan BuildPushWorkPlan(ClientContext &context, const string &branch_ref,
+                                      const string &write_conn_override, const string &table_filter) {
+	PushWorkPlan plan;
 	auto &storage = GetBranchStorage(context);
-	auto target_cat = ResolveCatalogForRef(context, storage, branch_ref);
-	auto tables = ListMainTables(*target_cat.catalog, target_cat.scan_context);
+	plan.target_cat = ResolveCatalogForRef(context, storage, branch_ref);
+	auto tables = ListMainTables(*plan.target_cat.catalog, plan.target_cat.scan_context);
 
 	if (!write_conn_override.empty()) {
 		UpstreamFactory::ValidateUriScheme(write_conn_override);
 	}
 	auto override_engine =
 	    write_conn_override.empty() ? UpstreamEngineType::POSTGRES : DetectEngineTypeFromUri(write_conn_override);
-
-	enum class PlannedDmlKind : uint8_t { INSERT, UPDATE, DELETE_ROW };
-	struct PlannedDdlCol {
-		string col_name;
-		string sql;
-	};
-	struct PlannedDmlOp {
-		PlannedDmlKind kind;
-		string pk;
-		string orig_base_hash;
-		string pk_where;
-		unordered_map<string, Value> row_vals;
-	};
-	struct PushWorkItem {
-		string table_name;
-		PgOverlayTableConfig cfg;
-		optional_ptr<DuckTableEntry> table;
-		vector<PlannedDdlCol> ddl_cols;
-		vector<string> active_cols;
-		vector<PlannedDmlOp> dml_ops;
-	};
-
-	vector<string> conn_order;
-	unordered_map<string, vector<PushWorkItem>> groups;
 
 	std::set<string> sorted_names;
 	for (auto &kv : tables) {
@@ -1698,7 +1704,7 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 		}
 		auto cfg = PgOverlayHelpers::ParseConfig(tbl);
 		const auto &item_dialect = UpstreamFactory::GetDialect(cfg.engine);
-		auto delta = PgOverlayHelpers::ReadDeltaMap(*target_cat.catalog, target_cat.scan_context, tname);
+		auto delta = PgOverlayHelpers::ReadDeltaMap(*plan.target_cat.catalog, plan.target_cat.scan_context, tname);
 		auto &columns = tbl.GetColumns();
 
 		PushWorkItem item;
@@ -1762,11 +1768,49 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 		if (auto cred_cache = GraftCredentialCache::GetOrCreate(context)) {
 			target_conn = cred_cache->Resolve(raw_conn);
 		}
-		if (groups.find(target_conn) == groups.end()) {
-			conn_order.push_back(target_conn);
+		if (plan.groups.find(target_conn) == plan.groups.end()) {
+			plan.conn_order.push_back(target_conn);
 		}
-		groups[target_conn].push_back(std::move(item));
+		plan.groups[target_conn].push_back(std::move(item));
 	}
+
+	return plan;
+}
+
+static string SerializeDryRunConflictsJson(const vector<BranchPushDriftConflict> &conflicts) {
+	auto *doc = duckdb_yyjson::yyjson_mut_doc_new(nullptr);
+	auto *arr = duckdb_yyjson::yyjson_mut_arr(doc);
+	duckdb_yyjson::yyjson_mut_doc_set_root(doc, arr);
+	for (auto &c : conflicts) {
+		auto *obj = duckdb_yyjson::yyjson_mut_obj(doc);
+		duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, obj, "op", c.op.c_str());
+		duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, obj, "pk_key", c.pk_key.c_str());
+		duckdb_yyjson::yyjson_mut_obj_add_strcpy(doc, obj, "reason", c.reason.c_str());
+		duckdb_yyjson::yyjson_mut_arr_append(arr, obj);
+	}
+	char *raw = duckdb_yyjson::yyjson_mut_write(doc, 0, nullptr);
+	string out = raw ? string(raw) : "[]";
+	if (raw) {
+		free(raw);
+	}
+	duckdb_yyjson::yyjson_mut_doc_free(doc);
+	return out;
+}
+
+} // namespace
+
+//===--------------------------------------------------------------------===//
+// PUSH BRANCH <branch_ref> [TO '<conn_str>'] [TABLE '<tbl>']
+//===--------------------------------------------------------------------===//
+vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientContext &context, const string &branch_ref,
+                                                                     const string &write_conn_override,
+                                                                     const string &table_filter) {
+	if (context.client_data && context.client_data->graft_sandbox_mode) {
+		throw PermissionException("PUSH BRANCH is disabled in Graft sandbox mode");
+	}
+	auto plan = BuildPushWorkPlan(context, branch_ref, write_conn_override, table_filter);
+	auto &conn_order = plan.conn_order;
+	auto &groups = plan.groups;
 
 	vector<BranchPushTableResult> results;
 	if (conn_order.empty()) {
@@ -2037,6 +2081,251 @@ vector<BranchPushTableResult> BranchDiffMergeManager::PushBranchToPg(ClientConte
 			for (auto &r : group_results) {
 				results.push_back(std::move(r));
 			}
+		}
+	}
+
+	return results;
+}
+
+//===--------------------------------------------------------------------===//
+// Read-Only OCC Dry-Run Push Preflight (Zero Upstream Writes)
+//===--------------------------------------------------------------------===//
+vector<BranchDryRunPushResult> BranchDiffMergeManager::DryRunPushBranch(ClientContext &context,
+                                                                        const string &branch_ref,
+                                                                        const string &write_conn_override,
+                                                                        const string &table_filter) {
+	if (context.client_data && context.client_data->graft_sandbox_mode && !write_conn_override.empty()) {
+		throw PermissionException("DRY RUN PUSH with a custom target URI is disabled in Graft sandbox mode");
+	}
+	auto plan = BuildPushWorkPlan(context, branch_ref, write_conn_override, table_filter);
+	auto &conn_order = plan.conn_order;
+	auto &groups = plan.groups;
+
+	vector<BranchDryRunPushResult> results;
+	if (conn_order.empty()) {
+		return results;
+	}
+
+	for (auto &target_conn : conn_order) {
+		auto &items = groups.at(target_conn);
+		if (!items.empty() && items[0].cfg.engine == UpstreamEngineType::ICEBERG) {
+			auto ice_target_uri = IcebergUri::Parse(target_conn);
+			IcebergCatalogClient ice_client(ice_target_uri);
+			for (auto &item : items) {
+				auto &cfg = item.cfg;
+				BranchDryRunPushResult res;
+				res.table_name = item.table_name;
+				res.engine = UpstreamEngineTypeToString(cfg.engine);
+
+				string target_ref;
+				if (!write_conn_override.empty() && !ice_target_uri.ref.empty()) {
+					target_ref = ice_target_uri.ref;
+				} else if (!cfg.iceberg_ref.empty()) {
+					target_ref = cfg.iceberg_ref;
+				} else {
+					target_ref = "main";
+				}
+
+				string table_loc_hint = write_conn_override.empty() ? cfg.iceberg_table_loc : "";
+				auto loaded = ice_client.LoadTable(cfg.pg_schema, cfg.pg_table, "", table_loc_hint, &context);
+				const auto &meta = loaded.metadata;
+
+				bool ref_existed = false;
+				int64_t current_ref_snap = -1;
+				if (target_ref == "main") {
+					current_ref_snap = meta.current_snapshot_id;
+					ref_existed = (meta.current_snapshot_id >= 0) || (meta.refs.find("main") != meta.refs.end());
+				} else {
+					auto rit = meta.refs.find(target_ref);
+					if (rit != meta.refs.end()) {
+						ref_existed = true;
+						current_ref_snap = rit->second.snapshot_id;
+					} else {
+						if (cfg.iceberg_snapshot_id >= 0 && !meta.FindSnapshot(cfg.iceberg_snapshot_id)) {
+							res.conflicts.push_back({item.table_name, "SNAPSHOT", "",
+							                         StringUtil::Format("base snapshot %lld no longer exists upstream",
+							                                            cfg.iceberg_snapshot_id)});
+						}
+						current_ref_snap = cfg.iceberg_snapshot_id;
+					}
+				}
+
+				if (ref_existed && current_ref_snap != cfg.iceberg_snapshot_id) {
+					res.conflicts.push_back(
+					    {item.table_name, "SNAPSHOT", "",
+					     StringUtil::Format("upstream snapshot on ref \"%s\" changed from %lld to %lld", target_ref,
+					                        cfg.iceberg_snapshot_id, current_ref_snap)});
+				}
+
+				const auto &active_schema = meta.GetCurrentSchema();
+				for (auto &ddl : item.ddl_cols) {
+					if (!active_schema.FindFieldByName(ddl.col_name)) {
+						res.ddl_statements++;
+					}
+				}
+				if (!item.ddl_cols.empty() && meta.current_schema_id != cfg.iceberg_schema_id) {
+					res.conflicts.push_back({item.table_name, "SCHEMA", "",
+					                         StringUtil::Format("upstream schema-id changed from %d to %d",
+					                                            cfg.iceberg_schema_id, meta.current_schema_id)});
+				}
+
+				if (!item.dml_ops.empty()) {
+					const auto &part_spec = meta.GetDefaultPartitionSpec();
+					for (auto &pf : part_spec.fields) {
+						string tr = StringUtil::Lower(pf.transform);
+						if (tr != "identity" && tr != "void") {
+							res.conflicts.push_back(
+							    {item.table_name, "DDL", "",
+							     StringUtil::Format("unsupported non-identity partition transform \"%s\"",
+							                        pf.transform)});
+						}
+					}
+
+					unordered_set<string> touched_pks;
+					touched_pks.reserve(item.dml_ops.size());
+					for (auto &op : item.dml_ops) {
+						touched_pks.insert(op.pk);
+					}
+
+					unordered_map<string, string> live_row_hashes;
+					int64_t scan_snap_id = current_ref_snap >= 0 ? current_ref_snap : cfg.iceberg_snapshot_id;
+					if (scan_snap_id >= 0 && meta.FindSnapshot(scan_snap_id)) {
+						auto scan_snap = meta.FindSnapshot(scan_snap_id);
+						const auto &scan_schema =
+						    scan_snap ? meta.GetSchemaById(scan_snap->schema_id) : meta.GetCurrentSchema();
+						ColumnList scan_col_list;
+						for (auto &f : scan_schema.fields) {
+							scan_col_list.AddColumn(ColumnDefinition(Identifier(f.name), f.duck_type));
+						}
+						vector<string> fetch_cols;
+						for (auto &c : cfg.pg_columns) {
+							if (scan_schema.FindFieldByName(c)) {
+								fetch_cols.push_back(c);
+							}
+						}
+						if (!fetch_cols.empty()) {
+							vector<column_t> all_cids;
+							IcebergScanEngine::ScanSnapshot(
+							    context, meta, scan_snap_id, "", fetch_cols, scan_col_list, all_cids, nullptr,
+							    [&](unordered_map<string, Value> &row_vals, const string &, int64_t) {
+								    string pk = PgOverlayHelpers::ComputePkKey(cfg.pk_columns, row_vals);
+								    if (touched_pks.count(pk)) {
+									    live_row_hashes[pk] =
+									        PgOverlayHelpers::ComputeRowHash(cfg.pg_columns, row_vals);
+								    }
+							    });
+						}
+					}
+
+					for (auto &op : item.dml_ops) {
+						if (op.kind == PlannedDmlKind::INSERT) {
+							res.inserted_rows++;
+							if (live_row_hashes.find(op.pk) != live_row_hashes.end()) {
+								res.conflicts.push_back({item.table_name, "INSERT", op.pk,
+								                         "primary key already exists upstream in Iceberg"});
+							}
+						} else if (op.kind == PlannedDmlKind::DELETE_ROW) {
+							res.deleted_rows++;
+							auto bit = live_row_hashes.find(op.pk);
+							if (bit == live_row_hashes.end()) {
+								res.conflicts.push_back({item.table_name, "DELETE", op.pk,
+								                         "row not found in live upstream Iceberg snapshot"});
+							} else if (!op.orig_base_hash.empty() && bit->second != op.orig_base_hash) {
+								res.conflicts.push_back({item.table_name, "DELETE", op.pk,
+								                         "row was concurrently modified upstream in Iceberg"});
+							}
+						} else {
+							res.updated_rows++;
+							auto bit = live_row_hashes.find(op.pk);
+							if (bit == live_row_hashes.end()) {
+								res.conflicts.push_back({item.table_name, "UPDATE", op.pk,
+								                         "row not found in live upstream Iceberg snapshot"});
+							} else if (!op.orig_base_hash.empty() && bit->second != op.orig_base_hash) {
+								res.conflicts.push_back({item.table_name, "UPDATE", op.pk,
+								                         "row was concurrently modified upstream in Iceberg"});
+							}
+						}
+					}
+				}
+
+				res.conflict_count = res.conflicts.size();
+				res.status = res.conflicts.empty() ? "READY" : "CONFLICT";
+				res.details = SerializeDryRunConflictsJson(res.conflicts);
+				results.push_back(std::move(res));
+			}
+			continue;
+		}
+
+		// PostgreSQL & MySQL: strictly read-only preflight over pooled connection (no BEGIN, no FOR UPDATE, no writes).
+		auto group_results = UpstreamConnectionPool::ExecuteReadOnly(
+		    context, target_conn, [&](UpstreamClient &client) -> vector<BranchDryRunPushResult> {
+			    const auto &dialect = UpstreamFactory::GetDialect(items[0].cfg.engine);
+			    vector<BranchDryRunPushResult> local_out;
+			    local_out.reserve(items.size());
+			    for (auto &item : items) {
+				    auto &cfg = item.cfg;
+				    auto &columns = item.table->GetColumns();
+				    BranchDryRunPushResult res;
+				    res.table_name = item.table_name;
+				    res.engine = UpstreamEngineTypeToString(cfg.engine);
+
+				    for (auto &ddl : item.ddl_cols) {
+					    if (!client.ColumnExists(cfg.pg_schema, cfg.pg_table, ddl.col_name)) {
+						    res.ddl_statements++;
+					    }
+				    }
+
+				    string qualified_tbl = dialect.QualifyTable(cfg.pg_schema, cfg.pg_table);
+				    vector<string> quoted_cols;
+				    quoted_cols.reserve(cfg.pg_columns.size());
+				    for (auto &c : cfg.pg_columns) {
+					    quoted_cols.push_back(dialect.QuoteIdent(c));
+				    }
+				    string select_list = StringUtil::Join(quoted_cols, ", ");
+
+				    for (auto &op : item.dml_ops) {
+					    auto live_res = client.Query(
+					        StringUtil::Format("SELECT %s FROM %s WHERE %s", select_list, qualified_tbl, op.pk_where));
+					    if (op.kind == PlannedDmlKind::INSERT) {
+						    res.inserted_rows++;
+						    if (!live_res.rows.empty()) {
+							    res.conflicts.push_back({item.table_name, "INSERT", op.pk,
+							                             StringUtil::Format("primary key already exists upstream in %s",
+							                                                dialect.EngineName())});
+						    }
+					    } else {
+						    const char *op_name = op.kind == PlannedDmlKind::DELETE_ROW ? "DELETE" : "UPDATE";
+						    if (op.kind == PlannedDmlKind::DELETE_ROW) {
+							    res.deleted_rows++;
+						    } else {
+							    res.updated_rows++;
+						    }
+						    if (live_res.rows.empty()) {
+							    res.conflicts.push_back(
+							        {item.table_name, op_name, op.pk,
+							         StringUtil::Format("row was deleted upstream in %s", dialect.EngineName())});
+						    } else {
+							    auto live_vals = ParseSingleUpstreamRow(dialect, live_res, columns);
+							    auto live_hash = PgOverlayHelpers::ComputeRowHash(cfg.pg_columns, live_vals);
+							    if (!op.orig_base_hash.empty() && live_hash != op.orig_base_hash) {
+								    res.conflicts.push_back(
+								        {item.table_name, op_name, op.pk,
+								         StringUtil::Format("row was concurrently modified upstream in %s",
+								                            dialect.EngineName())});
+							    }
+						    }
+					    }
+				    }
+
+				    res.conflict_count = res.conflicts.size();
+				    res.status = res.conflicts.empty() ? "READY" : "CONFLICT";
+				    res.details = SerializeDryRunConflictsJson(res.conflicts);
+				    local_out.push_back(std::move(res));
+			    }
+			    return local_out;
+		    });
+		for (auto &r : group_results) {
+			results.push_back(std::move(r));
 		}
 	}
 
@@ -2355,6 +2644,83 @@ static void PushExecute(ClientContext &context, TableFunctionInput &data_p, Data
 	output.CheckCardinality(count);
 }
 
+// --- dry_run_push_branch(branch_ref [, write_conn [, table_name]]) ---
+struct DryRunPushState : public GlobalTableFunctionState {
+	vector<BranchDryRunPushResult> rows;
+	idx_t offset = 0;
+};
+
+static unique_ptr<FunctionData> DryRunPushBind(ClientContext &context, TableFunctionBindInput &input,
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto data = make_uniq<PushBindData>();
+	data->branch_ref = input.inputs[0].GetValue<string>();
+	if (input.inputs.size() >= 2 && !input.inputs[1].IsNull()) {
+		data->write_conn = input.inputs[1].GetValue<string>();
+	}
+	if (input.inputs.size() >= 3 && !input.inputs[2].IsNull()) {
+		data->table_filter = input.inputs[2].GetValue<string>();
+	}
+	names.emplace_back("table_name");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("engine");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("inserted_rows");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("updated_rows");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("deleted_rows");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("ddl_statements");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("conflict_count");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("status");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("details");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	return std::move(data);
+}
+
+static unique_ptr<GlobalTableFunctionState> DryRunPushInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<PushBindData>();
+	auto state = make_uniq<DryRunPushState>();
+	state->rows =
+	    BranchDiffMergeManager::DryRunPushBranch(context, bind.branch_ref, bind.write_conn, bind.table_filter);
+	return std::move(state);
+}
+
+static void DryRunPushExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &state = data_p.global_state->Cast<DryRunPushState>();
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	if (count == 0) {
+		return;
+	}
+	{
+		auto tbl_w = FlatVector::Writer<string_t>(output.data[0], count);
+		auto eng_w = FlatVector::Writer<string_t>(output.data[1], count);
+		auto ins_w = FlatVector::Writer<uint64_t>(output.data[2], count);
+		auto upd_w = FlatVector::Writer<uint64_t>(output.data[3], count);
+		auto del_w = FlatVector::Writer<uint64_t>(output.data[4], count);
+		auto ddl_w = FlatVector::Writer<uint64_t>(output.data[5], count);
+		auto conf_w = FlatVector::Writer<uint64_t>(output.data[6], count);
+		auto st_w = FlatVector::Writer<string_t>(output.data[7], count);
+		auto det_w = FlatVector::Writer<string_t>(output.data[8], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &r = state.rows[state.offset++];
+			tbl_w.WriteValue(string_t(r.table_name));
+			eng_w.WriteValue(string_t(r.engine));
+			ins_w.WriteValue(r.inserted_rows);
+			upd_w.WriteValue(r.updated_rows);
+			del_w.WriteValue(r.deleted_rows);
+			ddl_w.WriteValue(r.ddl_statements);
+			conf_w.WriteValue(r.conflict_count);
+			st_w.WriteValue(string_t(r.status));
+			det_w.WriteValue(string_t(r.details));
+		}
+	}
+	output.CheckCardinality(count);
+}
+
 } // namespace
 
 void BranchDiffMergeManager::RegisterFunctions(BuiltinFunctions &set) {
@@ -2393,6 +2759,15 @@ void BranchDiffMergeManager::RegisterFunctions(BuiltinFunctions &set) {
 	push_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, PushExecute,
 	                                   PushBind, PushInit));
 	set.AddFunction(push_set);
+
+	TableFunctionSet dry_run_push_set("dry_run_push_branch");
+	dry_run_push_set.AddFunction(
+	    TableFunction({LogicalType::VARCHAR}, DryRunPushExecute, DryRunPushBind, DryRunPushInit));
+	dry_run_push_set.AddFunction(
+	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, DryRunPushExecute, DryRunPushBind, DryRunPushInit));
+	dry_run_push_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                                           DryRunPushExecute, DryRunPushBind, DryRunPushInit));
+	set.AddFunction(dry_run_push_set);
 }
 
 } // namespace duckdb
