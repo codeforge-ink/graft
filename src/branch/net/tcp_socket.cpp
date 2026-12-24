@@ -1289,4 +1289,153 @@ void TcpSocket::RecvExact(void *data, idx_t len) {
 	}
 }
 
+idx_t TcpSocket::TryRecvSome(void *data, idx_t max_len) {
+	if (max_len == 0) {
+		return 0;
+	}
+	auto ptr = static_cast<char *>(data);
+
+	if (tls && tls->handshake_done) {
+#ifdef _WIN32
+		while (true) {
+			if (tls->dec_in_pos < tls->dec_in_buf.size()) {
+				idx_t avail = tls->dec_in_buf.size() - tls->dec_in_pos;
+				idx_t take = MinValue<idx_t>(avail, max_len);
+				memcpy(ptr, tls->dec_in_buf.data() + tls->dec_in_pos, take);
+				tls->dec_in_pos += take;
+				if (tls->dec_in_pos == tls->dec_in_buf.size()) {
+					tls->dec_in_buf.clear();
+					tls->dec_in_pos = 0;
+				}
+				return take;
+			}
+			if (tls->enc_in_buf.empty()) {
+				if (!RecvRawSome(fd, cancel_flag, tls->enc_in_buf)) {
+					return 0;
+				}
+			}
+			SecBuffer bufs[4] = {
+			    {static_cast<unsigned long>(tls->enc_in_buf.size()), SECBUFFER_DATA, tls->enc_in_buf.data()},
+			    {0, SECBUFFER_EMPTY, nullptr},
+			    {0, SECBUFFER_EMPTY, nullptr},
+			    {0, SECBUFFER_EMPTY, nullptr}};
+			SecBufferDesc desc {SECBUFFER_VERSION, 4, bufs};
+			SECURITY_STATUS ss = DecryptMessage(&tls->ctxt_handle, &desc, 0, nullptr);
+			if (ss == SEC_E_INCOMPLETE_MESSAGE) {
+				if (!RecvRawSome(fd, cancel_flag, tls->enc_in_buf)) {
+					if (tls->enc_in_buf.empty()) {
+						return 0;
+					}
+					throw IOException("TLS socket recv failed (incomplete TLS record at EOF)");
+				}
+				continue;
+			}
+			if (ss == SEC_I_CONTEXT_EXPIRED) {
+				tls->enc_in_buf.clear();
+				return 0;
+			}
+			if (ss != SEC_E_OK && ss != SEC_I_RENEGOTIATE) {
+				throw IOException("TLS DecryptMessage failed (0x%08x)", static_cast<uint32_t>(ss));
+			}
+			const uint8_t *plain_ptr = nullptr;
+			idx_t plain_len = 0;
+			const uint8_t *extra_ptr = nullptr;
+			idx_t extra_len = 0;
+			for (idx_t i = 0; i < 4; i++) {
+				if (bufs[i].BufferType == SECBUFFER_DATA && bufs[i].cbBuffer > 0) {
+					plain_ptr = static_cast<const uint8_t *>(bufs[i].pvBuffer);
+					plain_len = bufs[i].cbBuffer;
+				} else if (bufs[i].BufferType == SECBUFFER_EXTRA && bufs[i].cbBuffer > 0) {
+					extra_ptr = static_cast<const uint8_t *>(bufs[i].pvBuffer);
+					extra_len = bufs[i].cbBuffer;
+				}
+			}
+			idx_t taken = 0;
+			if (plain_len > 0 && plain_ptr != nullptr) {
+				taken = MinValue<idx_t>(plain_len, max_len);
+				memcpy(ptr, plain_ptr, taken);
+				if (taken < plain_len) {
+					tls->dec_in_buf.assign(plain_ptr + taken, plain_ptr + plain_len);
+					tls->dec_in_pos = 0;
+				}
+			}
+			if (extra_len > 0 && extra_ptr != nullptr) {
+				memmove(tls->enc_in_buf.data(), extra_ptr, extra_len);
+				tls->enc_in_buf.resize(extra_len);
+			} else {
+				tls->enc_in_buf.clear();
+			}
+			if (ss == SEC_I_RENEGOTIATE) {
+				SChannelRunHandshake(*tls, fd, cancel_flag);
+			}
+			if (taken > 0) {
+				return taken;
+			}
+		}
+#elif defined(GRAFT_HAS_OPENSSL)
+		while (true) {
+			if (cancel_flag != nullptr && SSL_pending(tls->ssl) == 0) {
+				while (cancel_flag->load()) {
+					intptr_t cur_check = fd.load();
+					if (cur_check == INVALID_FD || PollFdReadable(cur_check, 50)) {
+						break;
+					}
+				}
+				if (!cancel_flag->load()) {
+					return 0;
+				}
+			}
+			if (fd.load() == INVALID_FD) {
+				return 0;
+			}
+			int chunk = static_cast<int>(MinValue<idx_t>(max_len, 1 << 20));
+			int n = SSL_read(tls->ssl, ptr, chunk);
+			if (n > 0) {
+				return static_cast<idx_t>(n);
+			}
+			int err = SSL_get_error(tls->ssl, n);
+			if (err == SSL_ERROR_ZERO_RETURN || (err == SSL_ERROR_SYSCALL && n == 0)) {
+				return 0;
+			}
+			if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE ||
+			    (err == SSL_ERROR_SYSCALL && errno == EINTR)) {
+				continue;
+			}
+			throw IOException(FormatOpenSslError("TLS socket recv (SSL_read) failed"));
+		}
+#endif
+	}
+
+	while (true) {
+		if (cancel_flag != nullptr) {
+			while (cancel_flag->load()) {
+				intptr_t cur_check = fd.load();
+				if (cur_check == INVALID_FD || PollFdReadable(cur_check, 50)) {
+					break;
+				}
+			}
+			if (!cancel_flag->load()) {
+				return 0;
+			}
+		}
+		intptr_t cur = fd.load();
+		if (cur == INVALID_FD) {
+			return 0;
+		}
+		auto chunk = static_cast<int>(MinValue<idx_t>(max_len, 1 << 20));
+#ifdef _WIN32
+		int n = recv(ToNative(cur), ptr, chunk, 0);
+#else
+		ssize_t n = recv(ToNative(cur), ptr, static_cast<size_t>(chunk), 0);
+#endif
+		if (n < 0 && IsInterrupted(LastSocketError())) {
+			continue;
+		}
+		if (n <= 0) {
+			return 0;
+		}
+		return static_cast<idx_t>(n);
+	}
+}
+
 } // namespace duckdb

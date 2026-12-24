@@ -127,7 +127,7 @@ jobs:
 
       - name: Run Graft C++ API test suites
         run: |
-          build/reldebug/test/unittest "[pg_overlay],[pg_diff_merge_push],[graft_pg_server],[mysql_overlay],[mysql_diff_merge_push],[graft_mysql_server],[iceberg_overlay],[iceberg_diff_merge_push],[graft_perf],[graft_concurrency],[graft_tls]"
+          build/reldebug/test/unittest "[pg_overlay],[pg_diff_merge_push],[graft_pg_server],[mysql_overlay],[mysql_diff_merge_push],[graft_mysql_server],[iceberg_overlay],[iceberg_diff_merge_push],[graft_perf],[graft_concurrency],[graft_tls],[graft_mcp]"
 
       - name: Run Python Iceberg E2E integration test
         env:
@@ -226,7 +226,7 @@ jobs:
 
       - name: Run Graft C++ API test suites
         run: |
-          ${{ matrix.unittest_bin }} "[pg_overlay],[pg_diff_merge_push],[graft_pg_server],[mysql_overlay],[mysql_diff_merge_push],[graft_mysql_server],[iceberg_overlay],[iceberg_diff_merge_push],[graft_perf],[graft_concurrency],[graft_tls]"
+          ${{ matrix.unittest_bin }} "[pg_overlay],[pg_diff_merge_push],[graft_pg_server],[mysql_overlay],[mysql_diff_merge_push],[graft_mysql_server],[iceberg_overlay],[iceberg_diff_merge_push],[graft_perf],[graft_concurrency],[graft_tls],[graft_mcp]"
 
       - name: Run Python Iceberg E2E integration test
         env:

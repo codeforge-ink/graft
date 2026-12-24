@@ -53,6 +53,26 @@ struct BranchPushTableResult {
 	string status;
 };
 
+struct BranchPushDriftConflict {
+	string table_name;
+	string op; // "INSERT", "UPDATE", "DELETE", "SNAPSHOT", "SCHEMA", "DDL"
+	string pk_key;
+	string reason;
+};
+
+struct BranchDryRunPushResult {
+	string table_name;
+	string engine;
+	idx_t inserted_rows = 0;
+	idx_t updated_rows = 0;
+	idx_t deleted_rows = 0;
+	idx_t ddl_statements = 0;
+	idx_t conflict_count = 0;
+	string status; // "READY", "CONFLICT"
+	string details;
+	vector<BranchPushDriftConflict> conflicts;
+};
+
 struct BranchDiffMergeManager {
 	static vector<BranchDiffRow> DiffBranches(ClientContext &context, const string &from_ref, const string &to_ref,
 	                                          const string &table_filter = "");
@@ -68,6 +88,10 @@ struct BranchDiffMergeManager {
 	static vector<BranchPushTableResult> PushBranchToPg(ClientContext &context, const string &branch_ref,
 	                                                    const string &write_conn_override = "",
 	                                                    const string &table_filter = "");
+
+	static vector<BranchDryRunPushResult> DryRunPushBranch(ClientContext &context, const string &branch_ref,
+	                                                       const string &write_conn_override = "",
+	                                                       const string &table_filter = "");
 
 	static void RegisterFunctions(BuiltinFunctions &set);
 };

@@ -17,8 +17,9 @@ Graft (`codeforge-ink/graft`) is built on top of **DuckDB 2.0 LTS (`v2.0-cyanopt
 - **Local Credential Sidecar (`.graft_creds`)**: For persistent `.graft` stores, full upstream credentials may be cached locally in an owner-only (`0600`) sidecar file (`<store>.graft_creds`), which is excluded from git via `.gitignore` (`*.graft_creds`). Never commit `.graft_creds` files or expose them to untrusted local users.
 - **CLI / Env Passing**: Prefer `GRAFT_MOUNT_URI`, `--mount-file`, or `GRAFT_AUTH_TOKEN` over passing raw secrets on command-line arguments in multi-user environments.
 
-### 3. AI Agent MCP Server (`tools/graft/mcp_server.py`)
-- `mcp_server.py` defaults to `--sandbox` mode (disabling `MOUNT`, `PUSH BRANCH`, `COPY TO`, and `EXPORT DATABASE` inside agent queries) unless explicitly disabled by the operator, and passes mount URIs via environment variables rather than `argv`.
+### 3. Native AI Agent MCP Server (`graft mcp`)
+- `graft mcp` defaults to `--sandbox` mode (disabling `MOUNT`, `PUSH BRANCH`, `COPY TO`, `EXPORT DATABASE`, and custom `target_uri` overrides in `graft_dry_run_push`) unless `--no-sandbox` is explicitly passed by the operator.
+- When running Streamable HTTP (`graft mcp --transport http`), binding to a non-loopback host refuses to start without `--auth-token` / `--auth-token-file` / `GRAFT_AUTH_TOKEN` (unless `--allow-unauthenticated` is explicitly passed), and unauthenticated loopback servers reject non-loopback `Origin` headers to defend against DNS rebinding.
 - Running an LLM agent against an unsandboxed store or with `--no-sandbox` grants the agent the host user's SQL and network privileges. Always run untrusted agent workloads in `--sandbox` mode and inside an OS container/VM when stronger isolation is required.
 
 ### 4. `.graft` Store Files & Data Files
@@ -30,7 +31,7 @@ Graft (`codeforge-ink/graft`) is built on top of **DuckDB 2.0 LTS (`v2.0-cyanopt
 
 ### In Scope
 - Memory safety bugs (out-of-bounds access, use-after-free, integer overflow in wire/Avro/Iceberg parsers)
-- Authentication bypass or sandbox escape in `graft serve --sandbox` or `tools/graft/mcp_server.py`
+- Authentication bypass or sandbox escape in `graft serve --sandbox` or `graft mcp`
 - Credential leakage in `.graft` checkpoints, catalog tags, `SHOW MOUNTED TABLES`, logs, or error messages
 - Missing or broken TLS / cryptographic verification when `sslmode=require` / `verify-ca` / `verify-full` or `iceberg+https://` is enabled
 
@@ -46,7 +47,7 @@ Please report security vulnerabilities privately using GitHub's security advisor
 
 Please include:
 1. Graft version (`graft --version`) and operating system / architecture
-2. A clear description of the vulnerability and affected component (`graft`, `graft serve`, `mcp_server.py`, wire client, Iceberg/PG/MySQL overlay)
+2. A clear description of the vulnerability and affected component (`graft`, `graft serve`, `graft mcp`, wire client, Iceberg/PG/MySQL overlay)
 3. Minimal reproduction steps or proof-of-concept
 
 We will acknowledge receipt, investigate the report, coordinate a fix and CVE if applicable, and disclose publicly only after a patched release is available.

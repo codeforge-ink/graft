@@ -14,6 +14,7 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/query_result.hpp"
 
+#include <functional>
 #include <shared_mutex>
 
 namespace duckdb {
@@ -43,6 +44,9 @@ public:
 
 	//! Executes SQL on the session's pinned branch (switching the active branch under an exclusive lock if needed).
 	unique_ptr<QueryResult> ExecuteQuery(GraftSessionState &session, const string &sql, bool verbose = false);
+
+	//! Executes a read-only C++ callback on session under the shared execution lock.
+	void ExecuteReadCallback(GraftSessionState &session, const std::function<void(ClientContext &)> &callback);
 
 	//! Prepares SQL on the session's pinned branch.
 	unique_ptr<PreparedStatement> Prepare(GraftSessionState &session, const string &sql);

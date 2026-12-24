@@ -27,7 +27,9 @@ add_library_unity(
   server/pg_wire_server.cpp
   server/mysql_wire_codec_server.cpp
   server/mysql_wire_result_encoder.cpp
-  server/mysql_wire_server.cpp)
+  server/mysql_wire_server.cpp
+  server/mcp_server.cpp
+  server/mcp_http_server.cpp)
 set(ALL_OBJECT_FILES
     ${ALL_OBJECT_FILES} $<TARGET_OBJECTS:duckdb_branch>
     PARENT_SCOPE)

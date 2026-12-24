@@ -5,6 +5,7 @@
 #include "duckdb/branch/net/tcp_socket.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/server/graft_server_base.hpp"
+#include "duckdb/branch/server/mcp_server.hpp"
 #include "duckdb/branch/server/mysql_wire_server.hpp"
 #include "duckdb/branch/server/pg_wire_server.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
@@ -93,6 +94,7 @@ void PrintUsage() {
 Usage:
   graft [options]                    Start interactive SQL shell
   graft serve [options]              Start wire-protocol proxy server (PostgreSQL v3 or MySQL 8.0 v10)
+  graft mcp [options]                Start native in-process MCP server (Stdio or Streamable HTTP)
 
 Options:
   --mount <uri>              Upstream URI (postgres://..., mysql://..., iceberg://..., iceberg+rest://...)
@@ -100,20 +102,25 @@ Options:
   --store <path>             Local Graft CoW branch store file (default: ./graft.db)
   --schema <name>            Upstream schema/database override (PG default: public, MySQL default: URI database)
   --protocol <mode>          Wire proxy protocol for 'graft serve': auto | pg | mysql (default: auto)
-  --listen <host:port>       Listen address for 'graft serve' (default: 127.0.0.1:5433 for PG, 127.0.0.1:3307 for MySQL)
-  --auth-token <token>       Require wire authentication token/password in 'graft serve' mode
-  --auth-token-file <path>   Read wire authentication token/password from file
-  --allow-unauthenticated    Allow 'graft serve' to bind to a non-loopback address without --auth-token
+  --transport <mode>         MCP transport for 'graft mcp': stdio | http (default: stdio)
+  --path <endpoint>          HTTP endpoint path for 'graft mcp --transport http' (default: /mcp)
+  --listen <host:port>       Listen address for 'graft serve' / 'graft mcp --transport http'
+                             (defaults: 127.0.0.1:5433 PG, 127.0.0.1:3307 MySQL, 127.0.0.1:8080 MCP HTTP)
+  --auth-token <token>       Require auth token/password in 'graft serve' or 'graft mcp --transport http'
+  --auth-token-file <path>   Read auth token/password from file
+  --allow-unauthenticated    Allow binding to a non-loopback address without --auth-token
   --sandbox                  Lock down external file access, MOUNT, PUSH BRANCH, COPY TO, and EXPORT DATABASE
+                             (enabled by default in 'graft mcp')
+  --no-sandbox               Disable default sandbox mode in 'graft mcp'
   --json                     Emit structured JSON output for -c queries without banner or ANSI codes
   -c <sql>                   Execute SQL command(s) and exit
-  -v, --verbose              Log incoming SQL statements in 'graft serve' mode
+  -v, --verbose              Log incoming SQL/MCP calls in 'graft serve' / 'graft mcp' mode
   --version                  Print Graft version and exit
   -h, --help                 Show this help message
 
 Environment Variables:
   GRAFT_MOUNT_URI            Default upstream URI when --mount and --mount-file are omitted
-  GRAFT_AUTH_TOKEN           Default wire authentication token when --auth-token and --auth-token-file are omitted
+  GRAFT_AUTH_TOKEN           Default wire/MCP authentication token when --auth-token and --auth-token-file are omitted
 
 Interactive dot-commands:
   .help                      Show Graft SQL cheat sheet
@@ -650,15 +657,19 @@ int main(int argc, char **argv) {
 	InitConsoleUtf8AndColor();
 
 	bool serve_mode = false;
+	bool mcp_mode = false;
 	bool verbose = false;
 	bool allow_unauthenticated = false;
 	bool sandbox_mode = false;
+	bool no_sandbox_flag = false;
 	bool json_mode = false;
 	string mount_uri;
 	string mount_file;
 	string store_path = "graft.db";
 	string mount_schema;
 	string protocol_mode = "auto";
+	string mcp_transport = "stdio";
+	string mcp_path = "/mcp";
 	string listen_addr;
 	string auth_token;
 	string auth_token_file;
@@ -667,6 +678,9 @@ int main(int argc, char **argv) {
 	int i = 1;
 	if (i < argc && string(argv[i]) == "serve") {
 		serve_mode = true;
+		i++;
+	} else if (i < argc && string(argv[i]) == "mcp") {
+		mcp_mode = true;
 		i++;
 	}
 	for (; i < argc; i++) {
@@ -683,6 +697,8 @@ int main(int argc, char **argv) {
 			allow_unauthenticated = true;
 		} else if (arg == "--sandbox") {
 			sandbox_mode = true;
+		} else if (arg == "--no-sandbox") {
+			no_sandbox_flag = true;
 		} else if (arg == "--json") {
 			json_mode = true;
 		} else if (arg == "--mount" && i + 1 < argc) {
@@ -695,6 +711,10 @@ int main(int argc, char **argv) {
 			mount_schema = argv[++i];
 		} else if (arg == "--protocol" && i + 1 < argc) {
 			protocol_mode = StringUtil::Lower(argv[++i]);
+		} else if (arg == "--transport" && i + 1 < argc) {
+			mcp_transport = StringUtil::Lower(argv[++i]);
+		} else if (arg == "--path" && i + 1 < argc) {
+			mcp_path = argv[++i];
 		} else if (arg == "--listen" && i + 1 < argc) {
 			listen_addr = argv[++i];
 		} else if (arg == "--auth-token" && i + 1 < argc) {
@@ -709,7 +729,13 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	if (json_mode) {
+	if (mcp_mode && !no_sandbox_flag) {
+		sandbox_mode = true;
+	}
+	bool mcp_http = mcp_mode && (mcp_transport == "http" || mcp_transport == "streamable-http");
+	bool quiet_stdout_banner = json_mode || (mcp_mode && !mcp_http);
+
+	if (quiet_stdout_banner) {
 		g_use_ansi_color = false;
 	}
 
@@ -734,7 +760,7 @@ int main(int argc, char **argv) {
 			}
 		}
 
-		// Validate --protocol and non-loopback authentication policy BEFORE creating or opening the .graft store.
+		// Validate server flags and non-loopback authentication policy BEFORE creating or opening the .graft store.
 		if (serve_mode) {
 			if (protocol_mode != "auto" && protocol_mode != "pg" && protocol_mode != "postgres" &&
 			    protocol_mode != "postgresql" && protocol_mode != "mysql") {
@@ -753,6 +779,27 @@ int main(int argc, char **argv) {
 				             "or pass --allow-unauthenticated to explicitly override."
 				          << std::endl;
 				return 1;
+			}
+		}
+
+		if (mcp_mode) {
+			if (mcp_transport != "stdio" && mcp_transport != "http" && mcp_transport != "streamable-http") {
+				std::cerr << "Invalid --transport value: " << mcp_transport << " (expected stdio or http)" << std::endl;
+				return 1;
+			}
+			if (mcp_http) {
+				string pre_host = "127.0.0.1";
+				uint16_t pre_port = 0;
+				if (!listen_addr.empty()) {
+					ParseListenAddr(listen_addr, 8080, pre_host, pre_port);
+				}
+				if (!TcpSocket::IsLoopbackHost(pre_host) && auth_token.empty() && !allow_unauthenticated) {
+					std::cerr << "Refusing to bind Graft MCP HTTP server to non-loopback host '" << pre_host
+					          << "' without authentication. Provide --auth-token / --auth-token-file / "
+					             "GRAFT_AUTH_TOKEN, or pass --allow-unauthenticated to explicitly override."
+					          << std::endl;
+					return 1;
+				}
 			}
 		}
 
@@ -799,7 +846,7 @@ int main(int argc, char **argv) {
 					}
 					return 1;
 				}
-				if (!json_mode) {
+				if (!quiet_stdout_banner) {
 					auto parsed = UpstreamConnectionParams::Parse(mount_uri);
 					if (!mount_schema.empty()) {
 						parsed.schema = mount_schema;
@@ -807,13 +854,20 @@ int main(int argc, char **argv) {
 					std::cout << Ansi(ANSI_CYAN) << "Graft " << GRAFT_VERSION_STRING << Ansi(ANSI_RESET)
 					          << " — Mounted " << parsed.ToRedactedString() << " (" << mres->RowCount()
 					          << " tables, 0 rows copied)" << std::endl;
+				} else if (mcp_mode && verbose) {
+					auto parsed = UpstreamConnectionParams::Parse(mount_uri);
+					if (!mount_schema.empty()) {
+						parsed.schema = mount_schema;
+					}
+					std::cerr << "[graft mcp] Mounted " << parsed.ToRedactedString() << " (" << mres->RowCount()
+					          << " tables, 0 rows copied)" << std::endl;
 				}
-			} else if (!json_mode) {
+			} else if (!quiet_stdout_banner) {
 				std::cout << Ansi(ANSI_CYAN) << "Graft " << GRAFT_VERSION_STRING << Ansi(ANSI_RESET)
 				          << " — Opened existing store '" << store_path << "' (branch: " << Ansi(ANSI_GREEN)
 				          << GetActiveBranchLabel(con) << Ansi(ANSI_RESET) << ")" << std::endl;
 			}
-		} else if (!json_mode) {
+		} else if (!quiet_stdout_banner) {
 			std::cout << Ansi(ANSI_CYAN) << "Graft " << GRAFT_VERSION_STRING << Ansi(ANSI_RESET) << " — Opened store '"
 			          << store_path << "' (branch: " << Ansi(ANSI_GREEN) << GetActiveBranchLabel(con)
 			          << Ansi(ANSI_RESET) << ")" << std::endl;
@@ -833,6 +887,58 @@ int main(int argc, char **argv) {
 			if (lock_res->HasError()) {
 				throw InvalidInputException("Failed to lock sandbox configuration: %s", lock_res->GetError());
 			}
+		}
+
+		if (mcp_mode) {
+			GraftMcpConfig mcfg;
+			mcfg.default_branch = GetActiveBranchLabel(con);
+			mcfg.server_version = GRAFT_VERSION_STRING;
+			mcfg.sandbox = sandbox_mode;
+			mcfg.verbose = verbose;
+			mcfg.auth_token = auth_token;
+			mcfg.endpoint_path = mcp_path;
+
+			if (mcp_http) {
+				if (listen_addr.empty()) {
+					mcfg.listen_host = "127.0.0.1";
+					mcfg.listen_port = 8080;
+				} else {
+					ParseListenAddr(listen_addr, 8080, mcfg.listen_host, mcfg.listen_port);
+				}
+				if (!TcpSocket::IsLoopbackHost(mcfg.listen_host) && mcfg.auth_token.empty()) {
+					std::cerr << Ansi(ANSI_RED) << "Warning: " << Ansi(ANSI_RESET)
+					          << "Graft MCP HTTP server is binding to non-loopback host '" << mcfg.listen_host
+					          << "' with no authentication enabled (--allow-unauthenticated). Restrict network access "
+					             "accordingly."
+					          << std::endl;
+				}
+				GraftMcpHttpServer http_server(db, mcfg);
+				uint16_t port = http_server.Start();
+				g_stop_requested = 0;
+				std::signal(SIGINT, SignalHandler);
+				std::signal(SIGTERM, SignalHandler);
+
+				std::cout << "Graft MCP Streamable HTTP server listening on http://" << mcfg.listen_host << ":" << port
+				          << http_server.GetMcpConfig().endpoint_path << " (sandbox: " << (mcfg.sandbox ? "on" : "off")
+				          << ")" << std::endl;
+				std::cout << "Press Ctrl+C to stop." << std::endl;
+
+				while (!g_stop_requested && http_server.IsRunning()) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(50));
+				}
+				http_server.Stop();
+				return 0;
+			}
+
+			// Stdio transport: stdout is reserved exclusively for JSON-RPC 2.0 frames.
+			if (verbose) {
+				std::cerr << "[graft mcp] Ready on stdio (store: " << store_path << ", branch: " << mcfg.default_branch
+				          << ", sandbox: " << (mcfg.sandbox ? "on" : "off") << ")" << std::endl;
+			}
+			GraftSessionRunner mcp_runner;
+			GraftMcpEngine mcp_engine(db, mcp_runner, mcfg);
+			mcp_engine.ServeStdio(std::cin, std::cout, nullptr);
+			return 0;
 		}
 
 		if (!one_shot_sql.empty()) {

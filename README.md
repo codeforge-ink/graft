@@ -67,7 +67,7 @@ Prebuilt archives and `SHA256SUMS.txt` are also available on [GitHub Releases](h
 - **Interactive CLI**: Pretty-formatted SQL shell (`graft`), structured `--json` mode for scripting, and one-shot `-c` execution.
 - **PostgreSQL & MySQL wire proxies**: Connect existing tools and drivers (`psql`, `psycopg`, `mysql` CLI, `pymysql`, `mysql-connector-python`) directly to Graft via `graft serve`, with per-session branch pinning (`-c branch=<name>` for PG, `db/branch` or `db@branch` for MySQL).
 - **Security & sandboxing**: Built-in `--sandbox` mode (blocks external access, `MOUNT`, `PUSH BRANCH`, and file export), wire authentication tokens (required for non-loopback binds), TLS support, and automatic credential redaction.
-- **AI Agent MCP server**: Ready-to-use Model Context Protocol server (`tools/graft/mcp_server.py`) running in `--sandbox` mode by default so coding and data agents can safely branch, query, mutate, diff, merge, and export patches.
+- **Native AI Agent MCP server (`graft mcp`)**: Built-in in-process Model Context Protocol server supporting **Stdio** and **Streamable HTTP** (`--transport stdio|http`) in `--sandbox` mode by default, exposing 11 tools (`graft_schema`, `graft_branch_log`, `graft_reset_branch`, `graft_merge_conflicts`, `graft_dry_run_push`, and more) with warm connection/cache reuse.
 
 ---
 
@@ -200,17 +200,18 @@ with conn.cursor() as cur:
 conn.close()
 ```
 
-### 3. AI Agent MCP Server
+### 3. Native AI Agent MCP Server (`graft mcp`)
 
-`tools/graft/mcp_server.py` runs in `--sandbox` mode by default and exposes `graft_list_branches`, `graft_create_branch`, `graft_query`, `graft_diff`, `graft_export_patch`, and `graft_merge`:
+Graft ships a **built-in in-process MCP server** directly inside the single `graft` binary — zero Python dependencies, zero cold-start subprocess overhead, and persistent reuse of `UpstreamConnectionPool` and Iceberg `ObjectCache`. It runs in `--sandbox` mode by default, supports both **Stdio** (`--transport stdio`) and **Streamable HTTP** (`--transport http`), and exposes 11 tools: `graft_list_branches`, `graft_create_branch`, `graft_query`, `graft_schema`, `graft_branch_log`, `graft_reset_branch`, `graft_diff`, `graft_export_patch`, `graft_merge`, `graft_merge_conflicts`, and `graft_dry_run_push`.
 
+**Stdio transport (Claude Desktop / Cursor / Claude Code):**
 ```json
 {
   "mcpServers": {
     "graft": {
-      "command": "python",
+      "command": "graft",
       "args": [
-        "tools/graft/mcp_server.py",
+        "mcp",
         "--store", "./agent_sandbox.graft"
       ],
       "env": {
@@ -219,6 +220,15 @@ conn.close()
     }
   }
 }
+```
+
+**Streamable HTTP transport (remote or multi-agent MCP clients):**
+```bash
+graft mcp \
+  --transport http \
+  --listen 127.0.0.1:8080 \
+  --auth-token "$GRAFT_AUTH_TOKEN" \
+  --store ./agent_sandbox.graft
 ```
 
 ---
