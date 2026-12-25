@@ -315,6 +315,7 @@ BareLabelKeyword <- 'abort' /
 'handler' /
 'header' /
 'hold' /
+'iceberg' /
 'identity' /
 'if' /
 'immediate' /
@@ -401,6 +402,7 @@ BareLabelKeyword <- 'abort' /
 'owned' /
 'owner' /
 'parallel' /
+'parquet' /
 'parser' /
 'partial' /
 'partition' /
@@ -870,6 +872,7 @@ UnreservedKeyword <- 'ABORT' /
 'HOLD' /
 'HOUR' /
 'HOURS' /
+'ICEBERG' /
 'IDENTITY' /
 'IF' /
 'IGNORE' /
@@ -956,6 +959,7 @@ UnreservedKeyword <- 'ABORT' /
 'OWNED' /
 'OWNER' /
 'PARALLEL' /
+'PARQUET' /
 'PARSER' /
 'PARTIAL' /
 'PARTITION' /
@@ -1184,6 +1188,7 @@ BranchStatement <-
 	ShowMountedTablesStatement /
 	MergeBranchStatement /
 	ExportPatchStatement /
+	ExportBranchStatement /
 	PushBranchStatement
 
 BranchNameRef <- BranchUnquotedName / Identifier / StringLiteral
@@ -1193,6 +1198,10 @@ MountSchemaClause <- 'SCHEMA' BranchNameRef
 MergeBranchStrategyClause <- 'WITH' 'STRATEGY' BranchNameRef
 BranchTableFilterClause <- 'TABLE' BranchNameRef
 PushTargetConnClause <- 'TO' StringLiteral
+ExportBranchFormat <- ExportBranchParquetFormat / ExportBranchIcebergFormat
+ExportBranchParquetFormat <- 'PARQUET'
+ExportBranchIcebergFormat <- 'ICEBERG'
+ExportBranchPartitionClause <- 'PARTITION' 'BY' Parens(List(BranchNameRef))
 
 CreateBranchStatement <- 'CREATE' 'BRANCH' BranchNameRef BranchFromClause?
 UseBranchStatement <- 'USE' 'BRANCH' BranchNameRef
@@ -1207,6 +1216,7 @@ FreezeTableStatement <- 'FREEZE' 'TABLE' BranchNameRef
 ShowMountedTablesStatement <- 'SHOW' 'MOUNTED' 'TABLES'
 MergeBranchStatement <- 'MERGE' 'BRANCH' BranchNameRef MergeBranchStrategyClause?
 ExportPatchStatement <- 'EXPORT' 'PATCH' 'FROM' BranchNameRef 'TO' BranchNameRef BranchTableFilterClause?
+ExportBranchStatement <- 'EXPORT' 'BRANCH' BranchNameRef 'TO' ExportBranchFormat StringLiteral BranchTableFilterClause? ExportBranchPartitionClause?
 PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef PushTargetConnClause? BranchTableFilterClause?
 
 CallStatement <- 'CALL' QualifiedTableFunction TableFunctionArguments

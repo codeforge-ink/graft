@@ -2,6 +2,7 @@
 
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -92,7 +93,7 @@ bool IsMutatingSqlKeyword(const string &word) {
 	       word == "PUSH" || word == "RESET" || word == "CREATE_BRANCH" || word == "USE_BRANCH" ||
 	       word == "COMMIT_BRANCH" || word == "DROP_BRANCH" || word == "RESET_BRANCH" || word == "BRANCH_GC" ||
 	       word == "MERGE_BRANCH" || word == "MOUNT_SOURCE" || word == "FREEZE_TABLE" || word == "PUSH_BRANCH" ||
-	       word == "SET_TABLE_KEY";
+	       word == "SET_TABLE_KEY" || word == "EXPORT_BRANCH_PARQUET" || word == "EXPORT_BRANCH_ICEBERG";
 }
 
 } // namespace
@@ -247,6 +248,10 @@ void GraftSessionRunner::ApplySandboxToSessionLocked(GraftSessionState &session)
 							if (!local_loc.empty() && local_loc.find("://") == string::npos) {
 								db_instance.config.AddAllowedDirectory(local_loc);
 							}
+						}
+						if (!cfg.parquet_path.empty() || !cfg.parquet_root.empty()) {
+							ParquetCatalogClient::AllowMountedPathInSandbox(db_instance.config, cfg.parquet_path,
+							                                                cfg.parquet_root);
 						}
 					});
 				});

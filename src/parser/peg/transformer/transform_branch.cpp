@@ -1,4 +1,5 @@
 #include "duckdb/parser/peg/transformer/peg_transformer.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/star_expression.hpp"
@@ -72,9 +73,9 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformCommitBranchStatement(P
 }
 
 // ResetBranchStatement <- 'RESET' 'BRANCH' BranchNameRef 'TO' 'COMMIT' NumberLiteral
-unique_ptr<SQLStatement> PEGTransformerFactory::TransformResetBranchStatement(PEGTransformer &transformer,
-                                                                              const string &branch_name,
-                                                                              unique_ptr<ParsedExpression> commit_expr) {
+unique_ptr<SQLStatement>
+PEGTransformerFactory::TransformResetBranchStatement(PEGTransformer &transformer, const string &branch_name,
+                                                     unique_ptr<ParsedExpression> commit_expr) {
 	vector<unique_ptr<ParsedExpression>> args;
 	args.push_back(ConstantExpression::String(branch_name));
 	args.push_back(std::move(commit_expr));
@@ -174,6 +175,30 @@ unique_ptr<SQLStatement> PEGTransformerFactory::TransformExportPatchStatement(PE
 		args.push_back(ConstantExpression::String(*table_name));
 	}
 	return MakeBranchTableFunctionQuery("export_patch", std::move(args));
+}
+
+// ExportBranchPartitionClause <- 'PARTITION' 'BY' Parens(List(BranchNameRef))
+vector<string> PEGTransformerFactory::TransformExportBranchPartitionClause(PEGTransformer &transformer,
+                                                                           const vector<string> &partition_cols) {
+	return partition_cols;
+}
+
+// ExportBranchStatement <- 'EXPORT' 'BRANCH' BranchNameRef 'TO' ExportBranchFormat StringLiteral
+//                          BranchTableFilterClause? ExportBranchPartitionClause?
+unique_ptr<SQLStatement> PEGTransformerFactory::TransformExportBranchStatement(
+    PEGTransformer &transformer, const string &branch_ref, const string &format, const string &output_path,
+    const optional<string> &table_name, const optional<vector<string>> &partition_cols) {
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::String(branch_ref));
+	args.push_back(ConstantExpression::String(output_path));
+	if (table_name || (partition_cols && !partition_cols->empty())) {
+		args.push_back(table_name ? ConstantExpression::String(*table_name) : ConstantExpression::Null());
+	}
+	if (partition_cols && !partition_cols->empty()) {
+		args.push_back(ConstantExpression::String(StringUtil::Join(*partition_cols, ",")));
+	}
+	const string fn_name = StringUtil::CIEquals(format, "ICEBERG") ? "export_branch_iceberg" : "export_branch_parquet";
+	return MakeBranchTableFunctionQuery(fn_name, std::move(args));
 }
 
 // PushBranchStatement <- 'PUSH' 'BRANCH' BranchNameRef PushTargetConnClause? BranchTableFilterClause?

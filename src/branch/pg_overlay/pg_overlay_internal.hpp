@@ -17,6 +17,8 @@ namespace detail {
 
 Value EvaluateOverlayColumnDefault(ClientContext &context, const ColumnDefinition &col);
 void WriteOverlayValueToVector(Vector &vec, idx_t row_idx, const Value &val);
+string SerializeTagStringList(const vector<string> &items);
+vector<string> DeserializeTagStringList(const string &raw);
 
 } // namespace detail
 } // namespace duckdb

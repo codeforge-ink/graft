@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/branch/upstream/upstream_pool.hpp"
@@ -13,16 +14,21 @@
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/file_system.hpp"
 #include "duckdb/common/mutex.hpp"
+#include "duckdb/common/random_engine.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/vector/flat_vector.hpp"
+#include "duckdb/common/vector/vector_iterator.hpp"
 #include "duckdb/common/vector/vector_writer.hpp"
 #include "duckdb/function/built_in_functions.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/appender.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
@@ -1599,7 +1605,7 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 	}
 	const auto &patch_dialect = UpstreamFactory::GetDialect(patch_engine);
 	idx_t seq = 1;
-	if (patch_engine == UpstreamEngineType::ICEBERG) {
+	if (patch_engine == UpstreamEngineType::ICEBERG || patch_engine == UpstreamEngineType::PARQUET) {
 		for (auto &s : ddl_stmts) {
 			s.seq = seq++;
 			out.push_back(std::move(s));
@@ -1688,6 +1694,12 @@ static PushWorkPlan BuildPushWorkPlan(ClientContext &context, const string &bran
 	}
 	auto override_engine =
 	    write_conn_override.empty() ? UpstreamEngineType::POSTGRES : DetectEngineTypeFromUri(write_conn_override);
+	if (!write_conn_override.empty() && override_engine == UpstreamEngineType::PARQUET) {
+		throw InvalidInputException(
+		    "Cannot PUSH to read-only parquet:// target; original Parquet files are never modified. "
+		    "Use EXPORT BRANCH %s TO PARQUET '<out_path>' or EXPORT BRANCH %s TO ICEBERG '<iceberg_dir>' instead.",
+		    branch_ref, branch_ref);
+	}
 
 	std::set<string> sorted_names;
 	for (auto &kv : tables) {
@@ -1729,6 +1741,13 @@ static PushWorkPlan BuildPushWorkPlan(ClientContext &context, const string &bran
 			if (st.kind == EffectiveDeltaKind::UNCHANGED) {
 				continue;
 			}
+			if (cfg.engine == UpstreamEngineType::PARQUET) {
+				throw InvalidInputException(
+				    "Cannot PUSH read-only Parquet overlay table \"%s\"; original Parquet files are never modified. "
+				    "Use EXPORT BRANCH %s TO PARQUET '<out_path>' TABLE %s or EXPORT BRANCH %s TO ICEBERG "
+				    "'<iceberg_dir>' TABLE %s instead.",
+				    tname, branch_ref, tname, branch_ref, tname);
+			}
 			if (!cfg.HasPrimaryKey()) {
 				throw InvalidInputException("Cannot PUSH overlay table \"%s\" without a PRIMARY KEY", tname);
 			}
@@ -1752,6 +1771,15 @@ static PushWorkPlan BuildPushWorkPlan(ClientContext &context, const string &bran
 				op.pk_where = BuildPkWhereClause(item_dialect, cfg.pk_columns, base_vals);
 			}
 			item.dml_ops.push_back(std::move(op));
+		}
+
+		if (cfg.engine == UpstreamEngineType::PARQUET &&
+		    (!table_filter.empty() || !item.dml_ops.empty() || !item.ddl_cols.empty())) {
+			throw InvalidInputException(
+			    "Cannot PUSH read-only Parquet overlay table \"%s\"; original Parquet files are never modified. "
+			    "Use EXPORT BRANCH %s TO PARQUET '<out_path>' TABLE %s or EXPORT BRANCH %s TO ICEBERG '<iceberg_dir>' "
+			    "TABLE %s instead.",
+			    tname, branch_ref, tname, branch_ref, tname);
 		}
 
 		if (item.dml_ops.empty() && item.ddl_cols.empty()) {
@@ -2333,6 +2361,529 @@ vector<BranchDryRunPushResult> BranchDiffMergeManager::DryRunPushBranch(ClientCo
 }
 
 //===--------------------------------------------------------------------===//
+// EXPORT BRANCH <ref> TO PARQUET / ICEBERG '<output_path>' [TABLE '<tbl>'] [PARTITION BY (...)]
+//===--------------------------------------------------------------------===//
+namespace {
+
+static string SqlQuoteExportIdent(const string &ident) {
+	return "\"" + StringUtil::Replace(ident, "\"", "\"\"") + "\"";
+}
+
+static string SqlEscapeExportStr(const string &s) {
+	return "'" + StringUtil::Replace(s, "'", "''") + "'";
+}
+
+static string ResolveExportOutputPath(ClientContext &context, const string &raw_out) {
+	string trimmed = raw_out;
+	StringUtil::Trim(trimmed);
+	if (trimmed.empty()) {
+		throw InvalidInputException("EXPORT BRANCH output path cannot be empty");
+	}
+	string norm = IcebergPathUtil::UriToLocalPath(trimmed);
+	if (norm.find("://") != string::npos) {
+		return norm;
+	}
+	auto &fs = FileSystem::GetFileSystem(context);
+	string canon = fs.CanonicalizePath(norm);
+	return IcebergPathUtil::UriToLocalPath(canon);
+}
+
+static string CanonicalizeOverlapTarget(ClientContext &context, const string &path_in) {
+	if (path_in.empty()) {
+		return "";
+	}
+	string norm = IcebergPathUtil::UriToLocalPath(path_in);
+	if (norm.empty()) {
+		return "";
+	}
+	if (norm.find("://") == string::npos) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		norm = IcebergPathUtil::UriToLocalPath(fs.CanonicalizePath(norm));
+	}
+	return IcebergPathUtil::CanonicalizePathKey(norm);
+}
+
+static bool CanonicalPathsOverlap(ClientContext &context, const string &a_in, const string &b_in) {
+	string a = CanonicalizeOverlapTarget(context, a_in);
+	string b = CanonicalizeOverlapTarget(context, b_in);
+	if (a.empty() || b.empty()) {
+		return false;
+	}
+	if (a == "/" || b == "/") {
+		return true;
+	}
+	return a == b || StringUtil::StartsWith(a, b + "/") || StringUtil::StartsWith(b, a + "/");
+}
+
+static void
+ValidateExportOutputNotOverlappingMountedParquet(ClientContext &context, const string &abs_output,
+                                                 const unordered_map<string, optional_ptr<DuckTableEntry>> &tables) {
+	for (auto &kv : tables) {
+		auto &tbl = *kv.second;
+		if (!PgOverlayHelpers::IsPgOverlayTable(tbl)) {
+			continue;
+		}
+		auto cfg = PgOverlayHelpers::ParseConfig(tbl);
+		if (cfg.engine != UpstreamEngineType::PARQUET) {
+			continue;
+		}
+		string mount_base =
+		    !cfg.parquet_path.empty() ? ParquetCatalogClient::ComputeMountBasePath(cfg.parquet_path) : cfg.parquet_root;
+		if (CanonicalPathsOverlap(context, abs_output, mount_base)) {
+			throw InvalidInputException(
+			    "Refusing to export into mounted read-only Parquet source path \"%s\" (mounted table \"%s\"); choose a "
+			    "separate output directory",
+			    abs_output, kv.first);
+		}
+	}
+}
+
+static void ValidateSafeExportTableFilename(const string &tname) {
+	if (tname.empty() || tname == "." || tname == ".." || tname.find('/') != string::npos ||
+	    tname.find('\\') != string::npos) {
+		throw InvalidInputException("Cannot export table \"%s\": table name contains unsupported path characters",
+		                            tname);
+	}
+}
+
+static void StageUncommittedActiveTableIntoTemp(ClientContext &context, SingleFileStorageManager &storage,
+                                                DuckCatalog &catalog, DuckTableEntry &tbl, Connection &internal_conn,
+                                                const string &tmp_tbl) {
+	auto &columns = tbl.GetColumns();
+	idx_t ncols = columns.PhysicalColumnCount();
+	vector<string> col_defs;
+	vector<string> col_names;
+	col_defs.reserve(ncols);
+	col_names.reserve(ncols);
+	for (idx_t c = 0; c < ncols; c++) {
+		auto &col = columns.GetColumn(PhysicalIndex(c));
+		const auto &cname = col.Name().GetIdentifierName();
+		col_names.push_back(cname);
+		col_defs.push_back(SqlQuoteExportIdent(cname) + " " + col.Type().ToString());
+	}
+	auto create_res = internal_conn.Query("CREATE TEMP TABLE " + SqlQuoteExportIdent(tmp_tbl) + " (" +
+	                                      StringUtil::Join(col_defs, ", ") + ");");
+	if (create_res->HasError()) {
+		throw IOException("Failed to create temporary staging table for EXPORT BRANCH: %s", create_res->GetError());
+	}
+
+	Appender appender(internal_conn, Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA), Identifier(tmp_tbl));
+	if (!PgOverlayHelpers::IsLivePgOverlay(tbl)) {
+		auto &dt = tbl.GetStorage();
+		vector<StorageIndex> col_ids;
+		col_ids.reserve(ncols);
+		for (idx_t c = 0; c < ncols; c++) {
+			col_ids.emplace_back(c);
+		}
+		DataChunk chunk;
+		chunk.Initialize(Allocator::Get(context), tbl.GetTypes());
+		auto &tx = DuckTransaction::Get(context, storage.GetAttached());
+		TableScanState scan_state;
+		dt.InitializeScan(context, tx, scan_state, col_ids);
+		while (true) {
+			chunk.Reset();
+			dt.Scan(tx, chunk, scan_state);
+			if (chunk.size() == 0) {
+				break;
+			}
+			appender.AppendDataChunk(chunk);
+		}
+		appender.Close();
+		return;
+	}
+
+	// Live overlay table inside an explicit transaction: merge base dataset + uncommitted delta map.
+	auto cfg = PgOverlayHelpers::ParseConfig(tbl);
+	auto delta_map = PgOverlayHelpers::ReadDeltaMap(catalog, &context, cfg.local_table_name);
+	unordered_map<string, Value> col_defaults;
+	for (auto &col : columns.Physical()) {
+		const auto &cname = col.Name().GetIdentifierName();
+		if (col.HasDefaultValue() && col.DefaultValue().GetExpressionClass() == ExpressionClass::CONSTANT) {
+			auto dv = col.DefaultValue().Cast<ConstantExpression>().GetLiteral().ToValue();
+			col_defaults[cname] = dv.IsNull() ? Value(col.Type()) : dv.DefaultCastAs(col.Type());
+		} else {
+			col_defaults[cname] = Value(col.Type());
+		}
+	}
+
+	auto append_row_map = [&](const unordered_map<string, Value> &row_vals) {
+		appender.BeginRow();
+		for (idx_t c = 0; c < ncols; c++) {
+			auto &col = columns.GetColumn(PhysicalIndex(c));
+			const auto &cname = col.Name().GetIdentifierName();
+			auto vit = row_vals.find(cname);
+			Value v = (vit != row_vals.end()) ? vit->second : col_defaults[cname];
+			if (!v.IsNull() && v.type() != col.Type()) {
+				v = v.DefaultCastAs(col.Type());
+			}
+			appender.Append(v);
+		}
+		appender.EndRow();
+	};
+
+	string effective_conn = cfg.conn_str;
+	if (auto cred_cache = GraftCredentialCache::GetOrCreate(context)) {
+		effective_conn = cred_cache->Resolve(cfg.conn_str);
+	}
+
+	if (cfg.engine == UpstreamEngineType::PARQUET) {
+		vector<column_t> empty_cids;
+		IcebergSnapshotScanResult scan_result;
+		ParquetScanEngine::AcquireDatasetForScan(context, cfg, cfg.pg_columns, columns, empty_cids, nullptr, "",
+		                                         scan_result);
+		if (scan_result.collection && scan_result.collection->Count() > 0) {
+			vector<string> canon_names;
+			canon_names.reserve(scan_result.column_names.size());
+			for (auto &cn : scan_result.column_names) {
+				canon_names.push_back(columns.ColumnExists(Identifier(cn))
+				                          ? columns.GetColumn(Identifier(cn)).Name().GetIdentifierName()
+				                          : cn);
+			}
+			for (auto &src_chunk : scan_result.collection->Chunks()) {
+				for (idx_t r = 0; r < src_chunk.size(); r++) {
+					unordered_map<string, Value> row_vals;
+					for (idx_t c = 0; c < canon_names.size() && c < src_chunk.ColumnCount(); c++) {
+						row_vals[canon_names[c]] = src_chunk.GetValue(c, r);
+					}
+					string pk_key = PgOverlayHelpers::ComputePkKey(cfg.pk_columns, row_vals);
+					if (!pk_key.empty() && delta_map.entries.find(pk_key) != delta_map.entries.end()) {
+						continue;
+					}
+					append_row_map(row_vals);
+				}
+			}
+		}
+	} else if (cfg.engine == UpstreamEngineType::ICEBERG) {
+		auto ice_uri = IcebergUri::Parse(effective_conn);
+		IcebergCatalogClient ice_client(ice_uri);
+		auto loaded = ice_client.LoadTable(cfg.pg_schema, cfg.pg_table, cfg.iceberg_metadata_loc, cfg.iceberg_table_loc,
+		                                   &context);
+		vector<column_t> empty_cids;
+		IcebergScanEngine::ScanSnapshot(
+		    context, loaded.metadata, cfg.iceberg_snapshot_id, cfg.iceberg_ref, cfg.pg_columns, columns, empty_cids,
+		    nullptr, [&](unordered_map<string, Value> &row_vals, const string &, int64_t) {
+			    string pk_key = PgOverlayHelpers::ComputePkKey(cfg.pk_columns, row_vals);
+			    if (!pk_key.empty() && delta_map.entries.find(pk_key) != delta_map.entries.end()) {
+				    return;
+			    }
+			    append_row_map(row_vals);
+		    });
+	} else {
+		const auto &dialect = UpstreamFactory::GetDialect(cfg.engine);
+		auto up_res = UpstreamConnectionPool::ExecuteReadOnly(context, effective_conn, [&](UpstreamClient &client) {
+			return client.FetchTableRows(cfg.pg_schema, cfg.pg_table, cfg.pg_columns);
+		});
+		auto col_map = PgOverlayHelpers::MapUpstreamColumns(up_res, columns);
+		for (auto &up_row : up_res.rows) {
+			unordered_map<string, Value> row_vals;
+			PgOverlayHelpers::ParseUpstreamRow(dialect, up_res, col_map, up_row, row_vals);
+			string pk_key = PgOverlayHelpers::ComputePkKey(cfg.pk_columns, row_vals);
+			if (!pk_key.empty() && delta_map.entries.find(pk_key) != delta_map.entries.end()) {
+				continue;
+			}
+			append_row_map(row_vals);
+		}
+	}
+
+	for (auto &key : delta_map.insertion_order) {
+		auto &st = delta_map.entries.at(key);
+		if (st.is_deleted) {
+			continue;
+		}
+		auto row_vals = PgOverlayHelpers::DeserializeRowJson(st.latest_row_json, columns);
+		append_row_map(row_vals);
+	}
+	appender.Close();
+}
+
+static idx_t CountParquetFileRows(Connection &conn, const string &parquet_path) {
+	auto res = conn.Query("SELECT CAST(COALESCE(SUM(num_rows), 0) AS BIGINT) FROM parquet_file_metadata(" +
+	                      SqlEscapeExportStr(parquet_path) + ");");
+	if (res->HasError()) {
+		throw IOException("Failed to read exported Parquet metadata for \"%s\": %s", parquet_path, res->GetError());
+	}
+	for (auto &chunk : res->Collection().Chunks()) {
+		if (chunk.size() > 0) {
+			auto vals = chunk.data[0].Values<int64_t>();
+			if (vals[0].IsValid() && vals[0].GetValue() > 0) {
+				return static_cast<idx_t>(vals[0].GetValue());
+			}
+		}
+	}
+	return 0;
+}
+
+static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, const string &branch_ref,
+                                                       const string &output_path, const string &table_filter,
+                                                       const vector<string> &partition_cols, bool to_iceberg) {
+	if (context.client_data && context.client_data->graft_sandbox_mode) {
+		throw PermissionException("EXPORT BRANCH is disabled in Graft sandbox mode");
+	}
+	auto &storage = GetBranchStorage(context);
+	auto target_cat = ResolveCatalogForRef(context, storage, branch_ref);
+	ValidateNoUnsupportedSchemas(*target_cat.catalog, target_cat.scan_context, "EXPORT BRANCH");
+	auto tables = ListMainTables(*target_cat.catalog, target_cat.scan_context);
+
+	string abs_output = ResolveExportOutputPath(context, output_path);
+	ValidateExportOutputNotOverlappingMountedParquet(context, abs_output, tables);
+	if (!target_cat.is_active_live) {
+		auto &active_cat = storage.GetAttached().GetCatalog().Cast<DuckCatalog>();
+		auto active_tables = ListMainTables(active_cat, &context);
+		ValidateExportOutputNotOverlappingMountedParquet(context, abs_output, active_tables);
+	}
+
+	vector<string> target_names;
+	for (auto &kv : tables) {
+		if (!table_filter.empty() && !StringUtil::CIEquals(kv.first, table_filter)) {
+			continue;
+		}
+		target_names.push_back(kv.first);
+	}
+	std::sort(target_names.begin(), target_names.end());
+
+	if (!table_filter.empty() && target_names.empty()) {
+		throw CatalogException("Table \"%s\" does not exist on branch or commit \"%s\"", table_filter, branch_ref);
+	}
+
+	vector<BranchExportResult> results;
+	if (target_names.empty()) {
+		return results;
+	}
+
+	auto &fs = FileSystem::GetFileSystem(context);
+	Connection internal_conn(Connection::CreateInternal(*context.db));
+	string db_name = storage.GetAttached().GetName().GetIdentifierName();
+	bool single_table_mode = !table_filter.empty();
+	bool need_tx_staging = target_cat.is_active_live && !context.transaction.IsAutoCommit();
+
+	for (auto &tname : target_names) {
+		auto &tbl = *tables.at(tname);
+		auto &columns = tbl.GetColumns();
+
+		// Resolve partition columns (explicit PARTITION BY, or auto-inherit Hive columns for Iceberg upgrade).
+		vector<string> eff_part_cols;
+		unordered_set<string> seen_part_lower;
+		if (!partition_cols.empty()) {
+			for (auto &raw_pc : partition_cols) {
+				string pc = raw_pc;
+				StringUtil::Trim(pc);
+				if (pc.empty()) {
+					continue;
+				}
+				if (!columns.ColumnExists(Identifier(pc))) {
+					throw InvalidInputException("Partition column \"%s\" does not exist in table \"%s\"", pc, tname);
+				}
+				string resolved_pc = columns.GetColumn(Identifier(pc)).Name().GetIdentifierName();
+				if (!seen_part_lower.insert(StringUtil::Lower(resolved_pc)).second) {
+					throw InvalidInputException("Duplicate partition column \"%s\" in PARTITION BY", resolved_pc);
+				}
+				eff_part_cols.push_back(std::move(resolved_pc));
+			}
+		} else if (to_iceberg && PgOverlayHelpers::IsPgOverlayTable(tbl)) {
+			auto cfg = PgOverlayHelpers::ParseConfig(tbl);
+			if (cfg.engine == UpstreamEngineType::PARQUET && cfg.parquet_hive_partitioning) {
+				for (auto &hc : cfg.parquet_hive_columns) {
+					if (columns.ColumnExists(Identifier(hc))) {
+						string resolved_hc = columns.GetColumn(Identifier(hc)).Name().GetIdentifierName();
+						if (seen_part_lower.insert(StringUtil::Lower(resolved_hc)).second) {
+							eff_part_cols.push_back(std::move(resolved_hc));
+						}
+					}
+				}
+			}
+		}
+
+		vector<string> select_cols;
+		select_cols.reserve(columns.PhysicalColumnCount());
+		for (auto &col : columns.Physical()) {
+			select_cols.push_back(SqlQuoteExportIdent(col.Name().GetIdentifierName()));
+		}
+		string select_list = StringUtil::Join(select_cols, ", ");
+
+		string tmp_tbl;
+		string source_select_sql;
+		if (need_tx_staging) {
+			RandomEngine rng;
+			tmp_tbl =
+			    "__graft_export_tmp_" + StringUtil::Replace(UUID::ToString(UUID::GenerateRandomUUID(rng)), "-", "_");
+			StageUncommittedActiveTableIntoTemp(context, storage, *target_cat.catalog, tbl, internal_conn, tmp_tbl);
+			source_select_sql = StringUtil::Format("SELECT %s FROM %s", select_list, SqlQuoteExportIdent(tmp_tbl));
+		} else {
+			string qualified = SqlQuoteExportIdent(db_name) + ".\"main\"." + SqlQuoteExportIdent(tname);
+			if (target_cat.is_active_live) {
+				source_select_sql = StringUtil::Format("SELECT %s FROM %s", select_list, qualified);
+			} else {
+				source_select_sql = StringUtil::Format("SELECT %s FROM %s AT (COMMIT => %llu)", select_list, qualified,
+				                                       target_cat.commit_id);
+			}
+		}
+
+		struct TempTableDropGuard {
+			Connection &c;
+			string name;
+			~TempTableDropGuard() {
+				if (!name.empty()) {
+					c.Query("DROP TABLE IF EXISTS " + SqlQuoteExportIdent(name) + ";");
+				}
+			}
+		} drop_guard {internal_conn, tmp_tbl};
+
+		BranchExportResult res;
+		res.table_name = tname;
+		res.format = to_iceberg ? "ICEBERG" : "PARQUET";
+		res.partition_columns = StringUtil::Join(eff_part_cols, ",");
+		res.status = "EXPORTED";
+
+		if (!to_iceberg) {
+			auto lower_out = StringUtil::Lower(abs_output);
+			bool out_is_parquet_file =
+			    single_table_mode && eff_part_cols.empty() &&
+			    (StringUtil::EndsWith(lower_out, ".parquet") || StringUtil::EndsWith(lower_out, ".pq"));
+			if (eff_part_cols.empty()) {
+				string target_file;
+				if (out_is_parquet_file) {
+					target_file = abs_output;
+					string parent = IcebergPathUtil::ParentDir(target_file);
+					if (!parent.empty() && parent.find("://") == string::npos) {
+						fs.CreateDirectoriesRecursive(parent);
+					}
+				} else {
+					ValidateSafeExportTableFilename(tname);
+					if (abs_output.find("://") == string::npos) {
+						fs.CreateDirectoriesRecursive(abs_output);
+					}
+					target_file = IcebergPathUtil::JoinPath(abs_output, tname + ".parquet");
+				}
+				string copy_sql = StringUtil::Format("COPY (%s) TO %s (FORMAT PARQUET);", source_select_sql,
+				                                     SqlEscapeExportStr(target_file));
+				auto copy_res = internal_conn.Query(copy_sql);
+				if (copy_res->HasError()) {
+					throw IOException("Failed to export table \"%s\" to Parquet \"%s\": %s", tname, target_file,
+					                  copy_res->GetError());
+				}
+				res.output_path = target_file;
+				res.exported_rows = CountParquetFileRows(internal_conn, target_file);
+				res.files_written = 1;
+			} else {
+				if (!single_table_mode) {
+					ValidateSafeExportTableFilename(tname);
+				}
+				string target_dir = single_table_mode ? abs_output : IcebergPathUtil::JoinPath(abs_output, tname);
+				unordered_set<string> pre_existing_files;
+				if (target_dir.find("://") == string::npos) {
+					if (fs.DirectoryExists(target_dir)) {
+						for (auto &ef : ParquetCatalogClient::DiscoverFiles(target_dir, target_dir, &context)) {
+							pre_existing_files.insert(ef.canonical_path);
+						}
+					} else {
+						fs.CreateDirectoriesRecursive(target_dir);
+					}
+				}
+				vector<string> quoted_pcols;
+				quoted_pcols.reserve(eff_part_cols.size());
+				for (auto &pc : eff_part_cols) {
+					quoted_pcols.push_back(SqlQuoteExportIdent(pc));
+				}
+				string copy_sql = StringUtil::Format(
+				    "COPY (%s) TO %s (FORMAT PARQUET, PARTITION_BY (%s), FILENAME_PATTERN 'part_{uuid}', "
+				    "OVERWRITE_OR_IGNORE true);",
+				    source_select_sql, SqlEscapeExportStr(target_dir), StringUtil::Join(quoted_pcols, ", "));
+				auto copy_res = internal_conn.Query(copy_sql);
+				if (copy_res->HasError()) {
+					throw IOException("Failed to export partitioned table \"%s\" to Parquet \"%s\": %s", tname,
+					                  target_dir, copy_res->GetError());
+				}
+				auto written = ParquetCatalogClient::DiscoverFiles(target_dir, target_dir, &context);
+				idx_t total_rows = 0;
+				idx_t new_files = 0;
+				for (auto &wf : written) {
+					if (pre_existing_files.count(wf.canonical_path)) {
+						continue;
+					}
+					total_rows += CountParquetFileRows(internal_conn, wf.path);
+					new_files++;
+				}
+				res.output_path = target_dir;
+				res.exported_rows = total_rows;
+				res.files_written = new_files;
+			}
+		} else {
+			if (!single_table_mode) {
+				ValidateSafeExportTableFilename(tname);
+			}
+			string target_table_dir = single_table_mode ? abs_output : IcebergPathUtil::JoinPath(abs_output, tname);
+			auto pk_cols = ExtractTablePkColumns(tbl);
+			unordered_set<string> lower_pk_set;
+			for (auto &pk : pk_cols) {
+				lower_pk_set.insert(StringUtil::Lower(pk));
+			}
+
+			IcebergSchema schema;
+			schema.schema_id = 0;
+			int32_t next_field_id = 1;
+			for (auto &col : columns.Physical()) {
+				const auto &cname = col.Name().GetIdentifierName();
+				bool is_valid_id_type = !col.Type().IsNested() && col.Type().id() != LogicalTypeId::FLOAT &&
+				                        col.Type().id() != LogicalTypeId::DOUBLE;
+				bool is_id_field = is_valid_id_type && lower_pk_set.count(StringUtil::Lower(cname)) > 0;
+				schema.fields.push_back(IcebergField::FromDuckType(cname, col.Type(), next_field_id, is_id_field));
+			}
+			for (auto &pk : pk_cols) {
+				auto f = schema.FindFieldByName(pk);
+				if (f && f->required) {
+					schema.identifier_field_ids.push_back(f->id);
+				}
+			}
+
+			IcebergPartitionSpec part_spec;
+			part_spec.spec_id = 0;
+			int32_t part_field_id = 1000;
+			for (auto &pc : eff_part_cols) {
+				auto f = schema.FindFieldByName(pc);
+				if (!f) {
+					throw InvalidInputException("Partition column \"%s\" not found in Iceberg schema for \"%s\"", pc,
+					                            tname);
+				}
+				IcebergPartitionField pf;
+				pf.source_id = f->id;
+				pf.field_id = part_field_id++;
+				pf.name = f->name;
+				pf.transform = "identity";
+				part_spec.fields.push_back(std::move(pf));
+			}
+
+			auto ice_res = IcebergCatalogClient::CreateLocalTableFromSql(
+			    internal_conn, target_table_dir, source_select_sql, schema, part_spec, 2, &context);
+			res.output_path = target_table_dir;
+			res.exported_rows = ice_res.exported_rows;
+			res.files_written = ice_res.files_written;
+		}
+
+		results.push_back(std::move(res));
+	}
+
+	return results;
+}
+
+} // namespace
+
+vector<BranchExportResult> BranchDiffMergeManager::ExportBranchToParquet(ClientContext &context,
+                                                                         const string &branch_ref,
+                                                                         const string &output_path,
+                                                                         const string &table_filter,
+                                                                         const vector<string> &partition_cols) {
+	return ExportBranchInternal(context, branch_ref, output_path, table_filter, partition_cols, false);
+}
+
+vector<BranchExportResult> BranchDiffMergeManager::ExportBranchToIceberg(ClientContext &context,
+                                                                         const string &branch_ref,
+                                                                         const string &output_path,
+                                                                         const string &table_filter,
+                                                                         const vector<string> &partition_cols) {
+	return ExportBranchInternal(context, branch_ref, output_path, table_filter, partition_cols, true);
+}
+
+//===--------------------------------------------------------------------===//
 // SQL Table Functions: diff / merge_branch / merge_conflicts / export_patch / push_branch_to_pg
 //===--------------------------------------------------------------------===//
 namespace {
@@ -2721,6 +3272,106 @@ static void DryRunPushExecute(ClientContext &context, TableFunctionInput &data_p
 	output.CheckCardinality(count);
 }
 
+// --- export_branch_parquet / export_branch_iceberg(branch_ref, output_path [, table_name [, partition_by_csv]]) ---
+struct ExportBranchBindData : public TableFunctionData {
+	string branch_ref;
+	string output_path;
+	string table_filter;
+	vector<string> partition_cols;
+	bool to_iceberg = false;
+};
+
+struct ExportBranchState : public GlobalTableFunctionState {
+	vector<BranchExportResult> rows;
+	idx_t offset = 0;
+};
+
+static unique_ptr<FunctionData> ExportBranchBindCommon(ClientContext &context, TableFunctionBindInput &input,
+                                                       vector<LogicalType> &return_types, vector<Identifier> &names,
+                                                       bool to_iceberg) {
+	auto data = make_uniq<ExportBranchBindData>();
+	data->branch_ref = input.inputs[0].GetValue<string>();
+	data->output_path = input.inputs[1].GetValue<string>();
+	data->to_iceberg = to_iceberg;
+	if (input.inputs.size() >= 3 && !input.inputs[2].IsNull()) {
+		data->table_filter = input.inputs[2].GetValue<string>();
+	}
+	if (input.inputs.size() >= 4 && !input.inputs[3].IsNull()) {
+		for (auto col : StringUtil::Split(input.inputs[3].GetValue<string>(), ',')) {
+			StringUtil::Trim(col);
+			if (!col.empty()) {
+				data->partition_cols.push_back(std::move(col));
+			}
+		}
+	}
+	names.emplace_back("table_name");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("format");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("output_path");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("exported_rows");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("files_written");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("partition_columns");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	names.emplace_back("status");
+	return_types.emplace_back(LogicalType::VARCHAR);
+	return std::move(data);
+}
+
+static unique_ptr<FunctionData> ExportBranchParquetBind(ClientContext &context, TableFunctionBindInput &input,
+                                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return ExportBranchBindCommon(context, input, return_types, names, false);
+}
+
+static unique_ptr<FunctionData> ExportBranchIcebergBind(ClientContext &context, TableFunctionBindInput &input,
+                                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return ExportBranchBindCommon(context, input, return_types, names, true);
+}
+
+static unique_ptr<GlobalTableFunctionState> ExportBranchInit(ClientContext &context, TableFunctionInitInput &input) {
+	auto &bind = input.bind_data->Cast<ExportBranchBindData>();
+	auto state = make_uniq<ExportBranchState>();
+	if (bind.to_iceberg) {
+		state->rows = BranchDiffMergeManager::ExportBranchToIceberg(context, bind.branch_ref, bind.output_path,
+		                                                            bind.table_filter, bind.partition_cols);
+	} else {
+		state->rows = BranchDiffMergeManager::ExportBranchToParquet(context, bind.branch_ref, bind.output_path,
+		                                                            bind.table_filter, bind.partition_cols);
+	}
+	return std::move(state);
+}
+
+static void ExportBranchExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &state = data_p.global_state->Cast<ExportBranchState>();
+	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
+	if (count == 0) {
+		return;
+	}
+	{
+		auto tbl_w = FlatVector::Writer<string_t>(output.data[0], count);
+		auto fmt_w = FlatVector::Writer<string_t>(output.data[1], count);
+		auto out_w = FlatVector::Writer<string_t>(output.data[2], count);
+		auto rows_w = FlatVector::Writer<uint64_t>(output.data[3], count);
+		auto files_w = FlatVector::Writer<uint64_t>(output.data[4], count);
+		auto part_w = FlatVector::Writer<string_t>(output.data[5], count);
+		auto st_w = FlatVector::Writer<string_t>(output.data[6], count);
+		for (idx_t i = 0; i < count; i++) {
+			auto &r = state.rows[state.offset++];
+			tbl_w.WriteValue(string_t(r.table_name));
+			fmt_w.WriteValue(string_t(r.format));
+			out_w.WriteValue(string_t(r.output_path));
+			rows_w.WriteValue(r.exported_rows);
+			files_w.WriteValue(r.files_written);
+			part_w.WriteValue(string_t(r.partition_columns));
+			st_w.WriteValue(string_t(r.status));
+		}
+	}
+	output.CheckCardinality(count);
+}
+
 } // namespace
 
 void BranchDiffMergeManager::RegisterFunctions(BuiltinFunctions &set) {
@@ -2768,6 +3419,26 @@ void BranchDiffMergeManager::RegisterFunctions(BuiltinFunctions &set) {
 	dry_run_push_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                           DryRunPushExecute, DryRunPushBind, DryRunPushInit));
 	set.AddFunction(dry_run_push_set);
+
+	TableFunctionSet export_pq_set("export_branch_parquet");
+	export_pq_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, ExportBranchExecute,
+	                                        ExportBranchParquetBind, ExportBranchInit));
+	export_pq_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                                        ExportBranchExecute, ExportBranchParquetBind, ExportBranchInit));
+	export_pq_set.AddFunction(
+	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                  ExportBranchExecute, ExportBranchParquetBind, ExportBranchInit));
+	set.AddFunction(export_pq_set);
+
+	TableFunctionSet export_ice_set("export_branch_iceberg");
+	export_ice_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, ExportBranchExecute,
+	                                         ExportBranchIcebergBind, ExportBranchInit));
+	export_ice_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                                         ExportBranchExecute, ExportBranchIcebergBind, ExportBranchInit));
+	export_ice_set.AddFunction(
+	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+	                  ExportBranchExecute, ExportBranchIcebergBind, ExportBranchInit));
+	set.AddFunction(export_ice_set);
 }
 
 } // namespace duckdb

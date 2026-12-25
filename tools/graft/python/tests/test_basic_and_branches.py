@@ -479,3 +479,41 @@ def test_error_handling_and_stream_consumption_guards(tmp_path: Path) -> None:
         db.use_branch("main")
     with pytest.raises(RuntimeError):
         db.clone()
+
+
+def test_export_parquet_and_iceberg_helpers(tmp_path: Path) -> None:
+    store = tmp_path / "export_py.graft"
+    out_pq = tmp_path / "out_items.parquet"
+    out_pq_part = tmp_path / "out_items_part"
+    out_ice = tmp_path / "out_items_ice"
+
+    with graftdb.connect(str(store)) as db:
+        db.sql("CREATE TABLE items (id INT PRIMARY KEY, grp VARCHAR, val DOUBLE);")
+        db.sql("INSERT INTO items VALUES (1, 'a', 10.5), (2, 'b', 20.5);")
+        db.commit("seed items")
+
+        res_pq = db.export_parquet("main", str(out_pq), table="items")
+        rows_pq = res_pq.fetchall()
+        assert len(rows_pq) == 1
+        assert rows_pq[0][0] == "items"
+        assert rows_pq[0][1] == "PARQUET"
+        assert rows_pq[0][3] == 2
+        assert out_pq.exists()
+
+        res_part = db.export_parquet("main", str(out_pq_part), table="items", partition_by=["grp"])
+        rows_part = res_part.fetchall()
+        assert rows_part[0][3] == 2
+        assert rows_part[0][4] == 2
+        assert rows_part[0][5] == "grp"
+
+        res_ice = db.export_iceberg("main", str(out_ice), table="items", partition_by="grp")
+        rows_ice = res_ice.fetchall()
+        assert rows_ice[0][1] == "ICEBERG"
+        assert rows_ice[0][3] == 2
+        assert (out_ice / "metadata" / "v1.metadata.json").exists()
+
+        # Non-string element in partition_by must raise TypeError/ValueError, not AttributeError
+        with pytest.raises((TypeError, ValueError)):
+            db.export_parquet("main", str(tmp_path / "bad.parquet"), table="items", partition_by=[123])  # type: ignore[list-item]
+        with pytest.raises(ValueError):
+            db.export_parquet("main", str(tmp_path / "bad2.parquet"), table="items", partition_by=["   "])

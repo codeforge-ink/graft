@@ -49,6 +49,12 @@ struct PgOverlayTagKeys {
 	static constexpr const char *ICEBERG_SNAPSHOT_ID = "graft_iceberg_snapshot_id";
 	static constexpr const char *ICEBERG_SCHEMA_ID = "graft_iceberg_schema_id";
 	static constexpr const char *ICEBERG_REF = "graft_iceberg_ref";
+	static constexpr const char *PARQUET_PATH = "graft_parquet_path";
+	static constexpr const char *PARQUET_ROOT = "graft_parquet_root";
+	static constexpr const char *PARQUET_HIVE_MODE = "graft_parquet_hive";
+	static constexpr const char *PARQUET_HIVE_COLS = "graft_parquet_hive_cols";
+	static constexpr const char *PARQUET_HIVE_TYPES = "graft_parquet_hive_types";
+	static constexpr const char *PARQUET_UNION_BY_NAME = "graft_parquet_union";
 };
 
 struct PgOverlayTableConfig {
@@ -66,6 +72,12 @@ struct PgOverlayTableConfig {
 	int64_t iceberg_snapshot_id = -1;
 	int32_t iceberg_schema_id = 0;
 	string iceberg_ref;
+	string parquet_path;
+	string parquet_root;
+	bool parquet_hive_partitioning = false;
+	vector<string> parquet_hive_columns;
+	unordered_map<string, string> parquet_hive_types;
+	bool parquet_union_by_name = true;
 	bool is_frozen = false;
 
 	bool HasPrimaryKey() const {

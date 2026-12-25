@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/net/tcp_socket.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/server/graft_server_base.hpp"
 #include "duckdb/branch/server/mcp_server.hpp"
@@ -97,7 +98,7 @@ Usage:
   graft mcp [options]                Start native in-process MCP server (Stdio or Streamable HTTP)
 
 Options:
-  --mount <uri>              Upstream URI (postgres://..., mysql://..., iceberg://..., iceberg+rest://...)
+  --mount <uri>              Upstream URI (parquet://..., iceberg://..., iceberg+rest://..., postgres://..., mysql://...)
   --mount-file <path>        Read upstream URI from file (avoids exposing credentials in process argv)
   --store <path>             Local Graft CoW branch store file (default: ./graft.db)
   --schema <name>            Upstream schema/database override (PG default: public, MySQL default: URI database)
@@ -109,7 +110,7 @@ Options:
   --auth-token <token>       Require auth token/password in 'graft serve' or 'graft mcp --transport http'
   --auth-token-file <path>   Read auth token/password from file
   --allow-unauthenticated    Allow binding to a non-loopback address without --auth-token
-  --sandbox                  Lock down external file access, MOUNT, PUSH BRANCH, COPY TO, and EXPORT DATABASE
+  --sandbox                  Lock down external file access, MOUNT, PUSH BRANCH, COPY TO, EXPORT BRANCH, and EXPORT DATABASE
                              (enabled by default in 'graft mcp')
   --no-sandbox               Disable default sandbox mode in 'graft mcp'
   --json                     Emit structured JSON output for -c queries without banner or ANSI codes
@@ -133,8 +134,8 @@ Interactive dot-commands:
 
 void PrintCheatSheet() {
 	std::cout << R"(Graft SQL Cheat Sheet:
-  MOUNT '<uri>' [SCHEMA '<name>'];                -- Mount PG, MySQL, or Iceberg upstream (0 rows copied)
-  SELECT * FROM set_table_key('tbl', 'id');       -- Declare logical key for keyless tables (e.g. Iceberg)
+  MOUNT '<uri>' [SCHEMA '<name>'];                -- Mount Parquet, Iceberg, PG, or MySQL upstream (0 rows copied)
+  SELECT * FROM set_table_key('tbl', 'id');       -- Declare logical key for keyless tables (e.g. Parquet/Iceberg)
   SHOW MOUNTED TABLES;                            -- Inspect mounted upstream tables
   SHOW BRANCHES;                                  -- List all CoW branches
   CREATE BRANCH exp_1;                            -- O(1) zero-copy branch (< 6ms)
@@ -147,6 +148,8 @@ void PrintCheatSheet() {
   MERGE BRANCH exp_1;                             -- LCA-based 3-way PK merge
   SELECT * FROM merge_conflicts();                -- Inspect any 3-way merge conflicts
   EXPORT PATCH FROM main TO exp_1;                -- Export OCC-guarded SQL patch
+  EXPORT BRANCH exp_1 TO PARQUET '<path>';        -- Export materialized branch to Parquet
+  EXPORT BRANCH exp_1 TO ICEBERG '<dir>';         -- Upgrade branch to Apache Iceberg v2 table/warehouse
   PUSH BRANCH exp_1 [TO '<uri>'];                 -- Atomic OCC-verified push to upstream
   FREEZE TABLE products;                          -- Materialize table locally into columnar CoW
   VACUUM BRANCHES;                                -- Mark-and-Sweep GC for unreachable CoW blocks
@@ -502,6 +505,10 @@ void AllowMountedIcebergDirectories(DuckDB &db, Connection &con) {
 								db.instance->config.AddAllowedDirectory(local_loc);
 							}
 						}
+						if (!ocfg.parquet_path.empty() || !ocfg.parquet_root.empty()) {
+							ParquetCatalogClient::AllowMountedPathInSandbox(db.instance->config, ocfg.parquet_path,
+							                                                ocfg.parquet_root);
+						}
 					});
 				});
 			}
@@ -563,6 +570,11 @@ string DetectMountedDbName(Connection &con, const string &mount_uri, const strin
 					return mount_schema;
 				}
 				return !parsed.database.empty() ? parsed.database : "iceberg";
+			} else if (parsed.engine == UpstreamEngineType::PARQUET) {
+				if (!mount_schema.empty()) {
+					return mount_schema;
+				}
+				return !parsed.database.empty() ? parsed.database : "parquet";
 			} else if (parsed.engine == UpstreamEngineType::MYSQL) {
 				if (!mount_schema.empty()) {
 					return mount_schema;

@@ -1249,7 +1249,7 @@ void IcebergScanEngine::AcquireSnapshotForScan(ClientContext &context, const Ice
 		full_col_map[StringUtil::Lower(schema.fields[i].name)] = i;
 	}
 
-	auto &buf_mgr = BufferManager::GetBufferManager(context);
+	auto &buf_mgr = BufferManager::GetBufferManager(*context.db);
 	const idx_t max_snapshot_bytes = MinValue<idx_t>(256ULL * 1024ULL * 1024ULL, buf_mgr.GetMaxMemory() / 4);
 
 	if (surviving_data.empty()) {

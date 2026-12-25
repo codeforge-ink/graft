@@ -23,6 +23,7 @@
 namespace duckdb {
 
 class ClientContext;
+class Connection;
 
 struct IcebergUri {
 	bool is_rest = false;
@@ -149,6 +150,19 @@ public:
 	                                           const IcebergPartitionSpec &partition_spec = IcebergPartitionSpec(),
 	                                           int32_t format_version = 2,
 	                                           optional_ptr<ClientContext> context = nullptr);
+
+	struct SqlCreateResult {
+		IcebergLoadedTable loaded;
+		idx_t exported_rows = 0;
+		idx_t files_written = 0;
+	};
+
+	//! Vectorized streaming Iceberg v2 table builder executing COPY (source_select_sql) TO Parquet with FIELD_IDS.
+	static SqlCreateResult CreateLocalTableFromSql(Connection &conn, const string &table_dir,
+	                                               const string &source_select_sql, const IcebergSchema &schema,
+	                                               const IcebergPartitionSpec &partition_spec = IcebergPartitionSpec(),
+	                                               int32_t format_version = 2,
+	                                               optional_ptr<ClientContext> context = nullptr);
 
 private:
 	IcebergUri uri;

@@ -79,6 +79,8 @@ static const TransformChildPlan FRAME_CHILDREN_BranchFromClause[] = {{PEGRuleId:
 static const TransformFramePlan FRAME_PLAN_BranchFromClause = {FRAME_CHILDREN_BranchFromClause, 1, 1, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_DropBranchStatement[] = {{PEGRuleId::BranchNameRef, TransformChildKind::REQUIRED, 2, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_DropBranchStatement = {FRAME_CHILDREN_DropBranchStatement, 1, 1, false, 0, {}};
+static const TransformChildPlan FRAME_CHILDREN_ExportBranchPartitionClause[] = {{PEGRuleId::BranchNameRef, TransformChildKind::LIST, 2, 0, false, {1, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
+static const TransformFramePlan FRAME_PLAN_ExportBranchPartitionClause = {FRAME_CHILDREN_ExportBranchPartitionClause, 1, 1, true, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_CreateBranchStatement[] = {{PEGRuleId::BranchFromClause, TransformChildKind::OPTIONAL, 3, 1, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::BranchNameRef, TransformChildKind::REQUIRED, 2, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_CreateBranchStatement = {FRAME_CHILDREN_CreateBranchStatement, 2, 2, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_ShowBranchLogStatement[] = {{PEGRuleId::BranchNameRef, TransformChildKind::OPTIONAL, 3, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
@@ -89,6 +91,8 @@ static const TransformChildPlan FRAME_CHILDREN_MergeBranchStatement[] = {{PEGRul
 static const TransformFramePlan FRAME_PLAN_MergeBranchStatement = {FRAME_CHILDREN_MergeBranchStatement, 2, 2, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_ExportPatchStatement[] = {{PEGRuleId::BranchTableFilterClause, TransformChildKind::OPTIONAL, 6, 2, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::BranchNameRef, TransformChildKind::REQUIRED, 5, 1, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::BranchNameRef, TransformChildKind::REQUIRED, 3, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_ExportPatchStatement = {FRAME_CHILDREN_ExportPatchStatement, 3, 3, false, 0, {}};
+static const TransformChildPlan FRAME_CHILDREN_ExportBranchStatement[] = {{PEGRuleId::ExportBranchPartitionClause, TransformChildKind::OPTIONAL, 7, 3, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::BranchTableFilterClause, TransformChildKind::OPTIONAL, 6, 2, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::ExportBranchFormat, TransformChildKind::REQUIRED, 4, 1, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::BranchNameRef, TransformChildKind::REQUIRED, 2, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
+static const TransformFramePlan FRAME_PLAN_ExportBranchStatement = {FRAME_CHILDREN_ExportBranchStatement, 4, 4, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_PushBranchStatement[] = {{PEGRuleId::BranchTableFilterClause, TransformChildKind::OPTIONAL, 4, 2, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::PushTargetConnClause, TransformChildKind::OPTIONAL, 3, 1, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::BranchNameRef, TransformChildKind::REQUIRED, 2, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
 static const TransformFramePlan FRAME_PLAN_PushBranchStatement = {FRAME_CHILDREN_PushBranchStatement, 3, 3, false, 0, {}};
 static const TransformChildPlan FRAME_CHILDREN_CallStatement[] = {{PEGRuleId::TableFunctionArguments, TransformChildKind::REQUIRED, 2, 1, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}, {PEGRuleId::QualifiedTableFunction, TransformChildKind::REQUIRED, 1, 0, false, {0, TRANSFORM_PATH_END, 0}, {0, TRANSFORM_PATH_END, 0}}};
@@ -1074,6 +1078,10 @@ static const TransformFrameOps GENERATED_FRAME_OPS[] = {
     {"MergeBranchStrategyClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeMergeBranchStrategyClauseTrampoline, &FRAME_PLAN_DropBranchStatement},
     {"BranchTableFilterClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeBranchTableFilterClauseTrampoline, &FRAME_PLAN_BranchFromClause},
     {"PushTargetConnClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizePushTargetConnClauseTrampoline, &FRAME_PLAN_Leaf},
+    {"ExportBranchFormat", &PEGTransformerFactory::InitializePlannedChoiceTrampoline, &PEGTransformerFactory::FinalizeExportBranchFormatTrampoline, &FRAME_PLAN_ChoiceEarlyIdentifierKeywordStringOperatorThrow},
+    {"ExportBranchParquetFormat", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeExportBranchParquetFormatTrampoline, &FRAME_PLAN_Leaf},
+    {"ExportBranchIcebergFormat", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeExportBranchIcebergFormatTrampoline, &FRAME_PLAN_Leaf},
+    {"ExportBranchPartitionClause", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeExportBranchPartitionClauseTrampoline, &FRAME_PLAN_ExportBranchPartitionClause},
     {"CreateBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCreateBranchStatementTrampoline, &FRAME_PLAN_CreateBranchStatement},
     {"UseBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeUseBranchStatementTrampoline, &FRAME_PLAN_DropBranchStatement},
     {"DropBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeDropBranchStatementTrampoline, &FRAME_PLAN_DropBranchStatement},
@@ -1087,6 +1095,7 @@ static const TransformFrameOps GENERATED_FRAME_OPS[] = {
     {"ShowMountedTablesStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeShowMountedTablesStatementTrampoline, &FRAME_PLAN_Leaf},
     {"MergeBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeMergeBranchStatementTrampoline, &FRAME_PLAN_MergeBranchStatement},
     {"ExportPatchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeExportPatchStatementTrampoline, &FRAME_PLAN_ExportPatchStatement},
+    {"ExportBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeExportBranchStatementTrampoline, &FRAME_PLAN_ExportBranchStatement},
     {"PushBranchStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizePushBranchStatementTrampoline, &FRAME_PLAN_PushBranchStatement},
     {"CallStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCallStatementTrampoline, &FRAME_PLAN_CallStatement},
     {"CheckpointStatement", &PEGTransformerFactory::InitializePlannedTrampoline, &PEGTransformerFactory::FinalizeCheckpointStatementTrampoline, &FRAME_PLAN_CheckpointStatement},
@@ -2693,6 +2702,51 @@ arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizePushTargetConnCla
 	return transformer.MakeResult<string>(result);
 }
 
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeExportBranchFormatTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	string result;
+	if (process.child_results[0]) {
+		result = process.TakeResult<string>(0);
+	} else {
+		auto &list_pr = process.parse_result.Cast<ListParseResult>();
+		auto &choice_result = list_pr.Child<ChoiceParseResult>(0).GetResult();
+		if (choice_result.type == ParseResultType::IDENTIFIER) {
+			result = choice_result.Cast<IdentifierParseResult>().identifier.GetIdentifierName();
+		} else if (choice_result.type == ParseResultType::KEYWORD) {
+			result = choice_result.Cast<KeywordParseResult>().keyword;
+		} else if (choice_result.type == ParseResultType::STRING) {
+			result = choice_result.Cast<StringLiteralParseResult>().result;
+		} else if (choice_result.type == ParseResultType::OPERATOR) {
+			result = choice_result.Cast<OperatorParseResult>().operator_token;
+		} else {
+			result = transformer.Transform<string>(choice_result);
+		}
+	}
+	return transformer.MakeResult<string>(result);
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeExportBranchParquetFormatTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	string result = "PARQUET";
+	return transformer.MakeResult<string>(result);
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeExportBranchIcebergFormatTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	string result = "ICEBERG";
+	return transformer.MakeResult<string>(result);
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeExportBranchPartitionClauseTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto &list_pr = process.parse_result.Cast<ListParseResult>();
+	auto dynamic_list_items = ExtractParseResultsFromList(ExtractResultFromParens(list_pr.GetChild(2)));
+	auto dynamic_child_count = dynamic_list_items.size();
+	vector<string> branch_name_ref;
+	branch_name_ref.reserve(dynamic_child_count);
+	for (idx_t i = 0; i < 0 + dynamic_child_count; i++) {
+		branch_name_ref.push_back(process.TakeResult<string>(i));
+	}
+	auto result = TransformExportBranchPartitionClause(transformer, branch_name_ref);
+	return transformer.MakeResult<vector<string>>(result);
+}
+
 arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeCreateBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
 	auto branch_name_ref = process.TakeResult<string>(0);
 	optional<string> branch_from_clause {};
@@ -2793,6 +2847,23 @@ arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeExportPatchStatem
 		branch_table_filter_clause = process.TakeResult<string>(2);
 	}
 	auto result = TransformExportPatchStatement(transformer, branch_name_ref, branch_name_ref_1, branch_table_filter_clause);
+	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
+}
+
+arena_ptr<TransformResultValue> PEGTransformerFactory::FinalizeExportBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process) {
+	auto &list_pr = process.parse_result.Cast<ListParseResult>();
+	auto branch_name_ref = process.TakeResult<string>(0);
+	auto export_branch_format = process.TakeResult<string>(1);
+	auto string_literal = TransformStringLiteral(transformer, list_pr.GetChild(5));
+	optional<string> branch_table_filter_clause {};
+	if (process.child_results[2]) {
+		branch_table_filter_clause = process.TakeResult<string>(2);
+	}
+	optional<vector<string>> export_branch_partition_clause {};
+	if (process.child_results[3]) {
+		export_branch_partition_clause = process.TakeResult<vector<string>>(3);
+	}
+	auto result = TransformExportBranchStatement(transformer, branch_name_ref, export_branch_format, string_literal, branch_table_filter_clause, export_branch_partition_clause);
 	return transformer.MakeResult<unique_ptr<SQLStatement>>(std::move(result));
 }
 

@@ -119,6 +119,7 @@ groups
 handler
 header
 hold
+iceberg
 identity
 if
 immediate
@@ -205,6 +206,7 @@ overriding
 owned
 owner
 parallel
+parquet
 parser
 partial
 partition

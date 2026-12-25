@@ -18,7 +18,7 @@
 
 namespace duckdb {
 
-enum class UpstreamEngineType : uint8_t { POSTGRES = 0, MYSQL = 1, ICEBERG = 2 };
+enum class UpstreamEngineType : uint8_t { POSTGRES = 0, MYSQL = 1, ICEBERG = 2, PARQUET = 3 };
 
 string UpstreamEngineTypeToString(UpstreamEngineType type);
 UpstreamEngineType UpstreamEngineTypeFromString(const string &name);

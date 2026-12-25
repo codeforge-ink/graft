@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/mysql_wire/mysql_protocol.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/branch/upstream/upstream_pool.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -1060,6 +1061,14 @@ static unique_ptr<GlobalTableFunctionState> PgOverlayScanInit(ClientContext &con
 		state->base_collection = std::move(snap_result.collection);
 		state->base_cache_pin = std::move(snap_result.cache_pin);
 		base_col_names = std::move(snap_result.column_names);
+	} else if (cfg.engine == UpstreamEngineType::PARQUET) {
+		IcebergSnapshotScanResult scan_result;
+		auto &diag_state = GraftContextDiagnosticsState::Get(context);
+		ParquetScanEngine::AcquireDatasetForScan(context, cfg, fetch_cols, columns, input.column_ids, input.filters,
+		                                         where_sql, scan_result, &diag_state.last_parquet_scan_stats);
+		state->base_collection = std::move(scan_result.collection);
+		state->base_cache_pin = std::move(scan_result.cache_pin);
+		base_col_names = std::move(scan_result.column_names);
 	} else {
 		auto up_res = UpstreamConnectionPool::ExecuteReadOnly(context, effective_conn, [&](UpstreamClient &client) {
 			return client.FetchTableRows(cfg.pg_schema, cfg.pg_table, fetch_cols, where_sql);

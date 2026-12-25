@@ -10,6 +10,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -141,6 +142,10 @@ void AllowMountedIcebergDirectories(DuckDB &db, Connection &con) {
 								db.instance->config.AddAllowedDirectory(local_loc);
 							}
 						}
+						if (!ocfg.parquet_path.empty() || !ocfg.parquet_root.empty()) {
+							ParquetCatalogClient::AllowMountedPathInSandbox(db.instance->config, ocfg.parquet_path,
+							                                                ocfg.parquet_root);
+						}
 					});
 				});
 			}
@@ -222,7 +227,7 @@ bool IsMutatingSqlKeyword(const string &word) {
 	       word == "PUSH" || word == "RESET" || word == "CREATE_BRANCH" || word == "USE_BRANCH" ||
 	       word == "COMMIT_BRANCH" || word == "DROP_BRANCH" || word == "RESET_BRANCH" || word == "BRANCH_GC" ||
 	       word == "MERGE_BRANCH" || word == "MOUNT_SOURCE" || word == "FREEZE_TABLE" || word == "PUSH_BRANCH" ||
-	       word == "SET_TABLE_KEY";
+	       word == "SET_TABLE_KEY" || word == "EXPORT_BRANCH_PARQUET" || word == "EXPORT_BRANCH_ICEBERG";
 }
 
 bool SqlMayChangeBranchState(const string &sql) {

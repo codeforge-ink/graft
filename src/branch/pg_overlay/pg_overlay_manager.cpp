@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/branch/upstream/upstream_pool.hpp"
 #include "duckdb/catalog/catalog.hpp"
@@ -98,8 +99,17 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 		int32_t schema_id = 0;
 		string ref;
 	};
+	struct ExtraParquetMountMeta {
+		string source_path;
+		string root_dir;
+		bool hive_enabled = false;
+		vector<string> hive_columns;
+		unordered_map<string, string> hive_types;
+		bool union_by_name = true;
+	};
 	vector<UpstreamTableMeta> up_tables;
 	vector<ExtraIcebergMountMeta> iceberg_extras;
+	vector<ExtraParquetMountMeta> parquet_extras;
 
 	if (params.engine == UpstreamEngineType::ICEBERG) {
 		auto ice_uri = IcebergUri::Parse(conn_str);
@@ -144,6 +154,28 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 			up_tables.push_back(std::move(utm));
 			iceberg_extras.push_back(std::move(ex));
 		}
+	} else if (params.engine == UpstreamEngineType::PARQUET) {
+		auto pq_uri = ParquetUri::Parse(conn_str);
+		ParquetCatalogClient pq_client(pq_uri);
+		auto loaded_tables = pq_client.IntrospectTables(context, schema_override, table_filter);
+		for (auto &lt : loaded_tables) {
+			UpstreamTableMeta utm;
+			utm.schema_name = lt.schema_name;
+			utm.table_name = lt.table_name;
+			utm.columns = std::move(lt.columns);
+			utm.primary_key_columns = std::move(lt.primary_key_columns);
+
+			ExtraParquetMountMeta ex;
+			ex.source_path = lt.source_path;
+			ex.root_dir = lt.root_dir;
+			ex.hive_enabled = lt.hive_enabled;
+			ex.hive_columns = std::move(lt.hive_columns);
+			ex.hive_types = std::move(lt.hive_types);
+			ex.union_by_name = lt.union_by_name;
+
+			up_tables.push_back(std::move(utm));
+			parquet_extras.push_back(std::move(ex));
+		}
 	} else {
 		up_tables = UpstreamConnectionPool::ExecuteReadOnly(
 		    context, conn_str, [&](UpstreamClient &client) { return client.IntrospectSchema(params.schema); });
@@ -172,7 +204,7 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 	vector<PgMountTableResult> results;
 	for (idx_t tbl_idx = 0; tbl_idx < up_tables.size(); tbl_idx++) {
 		auto &up_tbl = up_tables[tbl_idx];
-		if (!table_filter.empty() && up_tbl.table_name != table_filter) {
+		if (!table_filter.empty() && !StringUtil::CIEquals(up_tbl.table_name, table_filter)) {
 			continue;
 		}
 		if (up_tbl.columns.empty()) {
@@ -195,9 +227,9 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 		create_info->tags[PgOverlayTagKeys::CONN_STR] = redacted_uri;
 		create_info->tags[PgOverlayTagKeys::PG_SCHEMA] = up_tbl.schema_name;
 		create_info->tags[PgOverlayTagKeys::PG_TABLE] = up_tbl.table_name;
-		create_info->tags[PgOverlayTagKeys::PK_COLS] = StringUtil::Join(up_tbl.primary_key_columns, ",");
-		create_info->tags[PgOverlayTagKeys::PG_COLS] = StringUtil::Join(up_col_names, ",");
-		create_info->tags[PgOverlayTagKeys::NATIVE_TYPES] = StringUtil::Join(up_native_types, ",");
+		create_info->tags[PgOverlayTagKeys::PK_COLS] = detail::SerializeTagStringList(up_tbl.primary_key_columns);
+		create_info->tags[PgOverlayTagKeys::PG_COLS] = detail::SerializeTagStringList(up_col_names);
+		create_info->tags[PgOverlayTagKeys::NATIVE_TYPES] = detail::SerializeTagStringList(up_native_types);
 		if (params.engine == UpstreamEngineType::ICEBERG && tbl_idx < iceberg_extras.size()) {
 			auto &ex = iceberg_extras[tbl_idx];
 			create_info->tags[PgOverlayTagKeys::ICEBERG_TABLE_LOC] = ex.table_loc;
@@ -207,6 +239,20 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 			if (!ex.ref.empty()) {
 				create_info->tags[PgOverlayTagKeys::ICEBERG_REF] = ex.ref;
 			}
+		} else if (params.engine == UpstreamEngineType::PARQUET && tbl_idx < parquet_extras.size()) {
+			auto &ex = parquet_extras[tbl_idx];
+			create_info->tags[PgOverlayTagKeys::PARQUET_PATH] = ex.source_path;
+			create_info->tags[PgOverlayTagKeys::PARQUET_ROOT] = ex.root_dir;
+			create_info->tags[PgOverlayTagKeys::PARQUET_HIVE_MODE] = ex.hive_enabled ? "1" : "0";
+			if (!ex.hive_columns.empty()) {
+				create_info->tags[PgOverlayTagKeys::PARQUET_HIVE_COLS] =
+				    detail::SerializeTagStringList(ex.hive_columns);
+			}
+			auto ht_json = ParquetCatalogClient::SerializeHiveTypesJson(ex.hive_types);
+			if (!ht_json.empty()) {
+				create_info->tags[PgOverlayTagKeys::PARQUET_HIVE_TYPES] = std::move(ht_json);
+			}
+			create_info->tags[PgOverlayTagKeys::PARQUET_UNION_BY_NAME] = ex.union_by_name ? "1" : "0";
 		}
 
 		auto binder = Binder::CreateBinder(context);
@@ -331,6 +377,37 @@ idx_t PgOverlayManager::FreezeTable(ClientContext &context, const string &table_
 			    append_row_map(row_vals);
 		    },
 		    &diag_state.last_iceberg_scan_stats);
+	} else if (cfg.engine == UpstreamEngineType::PARQUET) {
+		vector<column_t> empty_cids;
+		IcebergSnapshotScanResult scan_result;
+		auto &diag_state = GraftContextDiagnosticsState::Get(context);
+		ParquetScanEngine::AcquireDatasetForScan(context, cfg, cfg.pg_columns, columns, empty_cids, nullptr, "",
+		                                         scan_result, &diag_state.last_parquet_scan_stats);
+		if (scan_result.collection && scan_result.collection->Count() > 0) {
+			vector<string> canon_names;
+			canon_names.reserve(scan_result.column_names.size());
+			for (auto &cn : scan_result.column_names) {
+				if (columns.ColumnExists(Identifier(cn))) {
+					canon_names.push_back(columns.GetColumn(Identifier(cn)).Name().GetIdentifierName());
+				} else {
+					canon_names.push_back(cn);
+				}
+			}
+			for (auto &src_chunk : scan_result.collection->Chunks()) {
+				for (idx_t r = 0; r < src_chunk.size(); r++) {
+					unordered_map<string, Value> row_vals;
+					row_vals.reserve(canon_names.size());
+					for (idx_t c = 0; c < canon_names.size() && c < src_chunk.ColumnCount(); c++) {
+						row_vals[canon_names[c]] = src_chunk.GetValue(c, r);
+					}
+					string pk_key = PgOverlayHelpers::ComputePkKey(cfg.pk_columns, row_vals);
+					if (!pk_key.empty() && delta_map.entries.find(pk_key) != delta_map.entries.end()) {
+						continue;
+					}
+					append_row_map(row_vals);
+				}
+			}
+		}
 	} else {
 		const auto &dialect = UpstreamFactory::GetDialect(cfg.engine);
 		auto up_res = UpstreamConnectionPool::ExecuteReadOnly(context, effective_conn, [&](UpstreamClient &client) {
@@ -404,7 +481,7 @@ PgMountTableResult PgOverlayManager::SetTableKey(ClientContext &context, const s
 		throw InvalidInputException("set_table_key requires at least one key column name");
 	}
 
-	table.tags[PgOverlayTagKeys::PK_COLS] = StringUtil::Join(resolved_keys, ",");
+	table.tags[PgOverlayTagKeys::PK_COLS] = detail::SerializeTagStringList(resolved_keys);
 	auto cfg = PgOverlayHelpers::ParseConfig(table);
 	PgMountTableResult r;
 	r.table_name = cfg.local_table_name;
@@ -654,6 +731,36 @@ static void IcebergStatsExecute(ClientContext &context, TableFunctionInput &data
 	output.CheckCardinality(1);
 }
 
+static unique_ptr<FunctionData> ParquetStatsBind(ClientContext &context, TableFunctionBindInput &input,
+                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
+	names.emplace_back("total_data_files");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("pruned_by_hive");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("pruned_by_stats");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("scanned_data_files");
+	return_types.emplace_back(LogicalType::UBIGINT);
+	names.emplace_back("used_snapshot_cache");
+	return_types.emplace_back(LogicalType::BOOLEAN);
+	return nullptr;
+}
+
+static void ParquetStatsExecute(ClientContext &context, TableFunctionInput &data_p, DataChunk &output) {
+	auto &state = data_p.global_state->Cast<IcebergStatsState>();
+	if (state.done) {
+		return;
+	}
+	state.done = true;
+	auto &st = GraftContextDiagnosticsState::Get(context).last_parquet_scan_stats;
+	FlatVector::Writer<uint64_t>(output.data[0], 1).WriteValue(st.total_data_files);
+	FlatVector::Writer<uint64_t>(output.data[1], 1).WriteValue(st.pruned_by_hive);
+	FlatVector::Writer<uint64_t>(output.data[2], 1).WriteValue(st.pruned_by_stats);
+	FlatVector::Writer<uint64_t>(output.data[3], 1).WriteValue(st.scanned_data_files);
+	FlatVector::Writer<bool>(output.data[4], 1).WriteValue(st.used_snapshot_cache);
+	output.CheckCardinality(1);
+}
+
 } // namespace detail
 
 void PgOverlayManager::RegisterFunctions(BuiltinFunctions &set) {
@@ -681,6 +788,10 @@ void PgOverlayManager::RegisterFunctions(BuiltinFunctions &set) {
 	TableFunction ice_stats_fn("graft_iceberg_scan_stats", {}, detail::IcebergStatsExecute, detail::IcebergStatsBind,
 	                           detail::IcebergStatsInit);
 	set.AddFunction(ice_stats_fn);
+
+	TableFunction pq_stats_fn("graft_parquet_scan_stats", {}, detail::ParquetStatsExecute, detail::ParquetStatsBind,
+	                          detail::IcebergStatsInit);
+	set.AddFunction(pq_stats_fn);
 }
 
 } // namespace duckdb
