@@ -1,5 +1,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 
+#include "duckdb/branch/index/prolly_index.hpp"
+#include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
@@ -98,8 +100,7 @@ BranchManager::~BranchManager() {
 }
 
 bool BranchManager::IsBranched() const {
-	lock_guard<mutex> guard(branch_lock);
-	return branched;
+	return branched.load();
 }
 
 string BranchManager::GetActiveBranch() const {
@@ -161,9 +162,39 @@ void BranchManager::InitializeBranchingLocked(ClientContext &context) {
 	EnsureNoActiveTransactionOnDB(context, db, "initialize branching");
 
 	auto &block_manager = GetSingleFileBlockManager();
+
+	// Upgrade any existing local/frozen main-schema tables to GraftProllyIndex so Commit #1 and all derived
+	// branches use Prolly Trees natively (converting existing ART PKs and attaching CONTENT_MULTISET to keyless
+	// tables).
+	bool upgraded_any_prolly = false;
+	{
+		auto &catalog = db.GetCatalog().Cast<DuckCatalog>();
+		auto tx = CatalogTransaction::GetSystemTransaction(catalog.GetDatabase());
+		auto main_schema = catalog.GetSchema(tx, Identifier::DefaultSchema(), OnEntryNotFound::RETURN_NULL);
+		if (main_schema) {
+			vector<optional_ptr<DuckTableEntry>> tables_to_upgrade;
+			main_schema->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+				if (entry.internal || entry.type != CatalogType::TABLE_ENTRY) {
+					return;
+				}
+				auto &tbl = entry.Cast<DuckTableEntry>();
+				if (PgOverlayHelpers::IsLivePgOverlay(tbl)) {
+					return;
+				}
+				if (!GraftProllyIndex::FindBranchProllyEntry(tbl.GetStorage())) {
+					tables_to_upgrade.push_back(&tbl);
+				}
+			});
+			for (auto &tbl : tables_to_upgrade) {
+				GraftProllyIndex::EnsureTableHasProllyIndex(*tbl, nullptr, false);
+				upgraded_any_prolly = true;
+			}
+		}
+	}
+
 	// Ensure current state is checkpointed before enabling CoW branching so Commit #1 has a valid catalog root.
-	bool need_initial_checkpoint =
-	    storage_manager.GetWALSize() > 0 || !MetaBlockPointer(block_manager.GetMetaBlock(), 0).IsValid();
+	bool need_initial_checkpoint = upgraded_any_prolly || storage_manager.GetWALSize() > 0 ||
+	                               !MetaBlockPointer(block_manager.GetMetaBlock(), 0).IsValid();
 	if (need_initial_checkpoint) {
 		CheckpointOptions opts;
 		opts.action = CheckpointAction::ALWAYS_CHECKPOINT;
@@ -721,8 +752,9 @@ shared_ptr<DuckCatalog> BranchManager::ResolveAtClauseCatalog(const BoundAtClaus
 	return GetOrLoadSnapshotCatalogLocked(commit_id);
 }
 
-void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unordered_set<block_id_t> &live_blocks,
-                                                 unordered_set<block_id_t> &live_meta_blocks) {
+void BranchManager::CollectCommitReachableBlocks(
+    const CommitEntry &commit, unordered_set<block_id_t> &live_blocks, unordered_set<block_id_t> &live_meta_blocks,
+    unordered_set<ProllyNodePtr, ProllyNodePtrHash> &visited_prolly_nodes) {
 	if (!commit.catalog_meta_block.IsValid()) {
 		return;
 	}
@@ -741,6 +773,8 @@ void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unor
 			live_meta_blocks.insert(bid);
 		}
 	}
+
+	auto &block_manager = GetSingleFileBlockManager();
 
 	tmp_catalog->ScanSchemas([&](SchemaCatalogEntry &schema) {
 		schema.Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
@@ -798,15 +832,37 @@ void BranchManager::CollectCommitReachableBlocks(const CommitEntry &commit, unor
 				}
 			}
 
-			// Index blocks
+			// Index blocks: traverse PROLLY trees read-only with cross-commit memoization, and collect ART blocks.
 			auto &indexes = dt.GetDataTableInfo()->GetIndexes();
-			IndexSerializationInfo ser_info;
-			auto index_infos = indexes.SerializeToDisk(QueryContext(), ser_info);
-			for (auto &idx_entry : index_infos.ordered_infos) {
-				for (auto &allocator : idx_entry.get().allocator_infos) {
-					for (auto &bp : allocator.block_pointers) {
-						if (bp.block_id != INVALID_BLOCK) {
-							live_blocks.insert(bp.block_id);
+			bool has_non_prolly = false;
+			for (auto idx_entry : indexes.IndexEntries()) {
+				if (idx_entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+					if (idx_entry->GetBindState() == IndexBindState::BOUND) {
+						auto rh = idx_entry->GetReadHandle<GraftProllyIndex>();
+						rh->CollectReachableBlocks(visited_prolly_nodes, live_blocks);
+					} else {
+						auto storage_info = idx_entry->SerializeToDisk(QueryContext(), case_insensitive_map_t<Value>());
+						GraftProllyIndex::CollectReachableBlocksFromStorageInfo(block_manager, storage_info,
+						                                                        visited_prolly_nodes, live_blocks);
+					}
+				} else {
+					has_non_prolly = true;
+				}
+			}
+			if (has_non_prolly) {
+				IndexSerializationInfo ser_info;
+				auto index_infos = indexes.SerializeToDisk(QueryContext(), ser_info);
+				for (auto &idx_entry : index_infos.ordered_infos) {
+					if (GraftProllyIndex::IsProllyStorageInfo(idx_entry.get())) {
+						GraftProllyIndex::CollectReachableBlocksFromStorageInfo(block_manager, idx_entry.get(),
+						                                                        visited_prolly_nodes, live_blocks);
+						continue;
+					}
+					for (auto &allocator : idx_entry.get().allocator_infos) {
+						for (auto &bp : allocator.block_pointers) {
+							if (bp.block_id != INVALID_BLOCK) {
+								live_blocks.insert(bp.block_id);
+							}
 						}
 					}
 				}
@@ -883,10 +939,11 @@ BranchGCStats BranchManager::GarbageCollect(ClientContext &context, bool prune_u
 	// 2. Mark all blocks reachable from every retained commit + current superblock.
 	unordered_set<block_id_t> live_blocks;
 	unordered_set<block_id_t> live_meta_blocks;
+	unordered_set<ProllyNodePtr, ProllyNodePtrHash> visited_prolly_nodes;
 	for (auto cid : reachable_commits) {
 		auto it = superblock.commits.find(cid);
 		if (it != superblock.commits.end()) {
-			CollectCommitReachableBlocks(it->second, live_blocks, live_meta_blocks);
+			CollectCommitReachableBlocks(it->second, live_blocks, live_meta_blocks, visited_prolly_nodes);
 		}
 	}
 	for (auto &ptr : current_superblock_pointers) {

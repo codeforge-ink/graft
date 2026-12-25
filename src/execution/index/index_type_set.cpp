@@ -1,3 +1,4 @@
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/execution/index/index_type.hpp"
 #include "duckdb/execution/index/index_type_set.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -5,8 +6,9 @@
 namespace duckdb {
 
 IndexTypeSet::IndexTypeSet() {
-	// Register the ART index type by default
+	// Register the ART and Graft PROLLY index types by default
 	RegisterIndexType(ART::GetARTIndexType());
+	RegisterIndexType(GraftProllyIndex::GetProllyIndexType());
 }
 
 optional_ptr<IndexType> IndexTypeSet::FindByName(const string &name) {

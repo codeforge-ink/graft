@@ -9,6 +9,8 @@
 #pragma once
 
 #include "duckdb/branch/branch_types.hpp"
+#include "duckdb/branch/index/prolly_types.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/lru_cache.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_ptr.hpp"
@@ -86,13 +88,14 @@ private:
 	void ReloadActiveBranchCatalogLocked(ClientContext &context, const CommitEntry &target_commit);
 	shared_ptr<DuckCatalog> GetOrLoadSnapshotCatalogLocked(branch_commit_id_t commit_id);
 	void CollectCommitReachableBlocks(const CommitEntry &commit, unordered_set<block_id_t> &live_blocks,
-	                                  unordered_set<block_id_t> &live_meta_blocks);
+	                                  unordered_set<block_id_t> &live_meta_blocks,
+	                                  unordered_set<ProllyNodePtr, ProllyNodePtrHash> &visited_prolly_nodes);
 
 private:
 	SingleFileStorageManager &storage_manager;
 	mutable mutex branch_op_lock;
 	mutable mutex branch_lock;
-	bool branched = false;
+	atomic<bool> branched {false};
 	BranchSuperblock superblock;
 	vector<MetaBlockPointer> current_superblock_pointers;
 

@@ -5,6 +5,11 @@ add_library_unity(
   branch_manager.cpp
   branch_functions.cpp
   branch_diff_merge.cpp
+  index/prolly_types.cpp
+  index/prolly_key_codec.cpp
+  index/prolly_node.cpp
+  index/prolly_tree.cpp
+  index/prolly_index.cpp
   net/tcp_socket.cpp
   upstream/upstream_client.cpp
   upstream/upstream_pool.cpp
