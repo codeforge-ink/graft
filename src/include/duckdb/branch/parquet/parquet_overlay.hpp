@@ -22,6 +22,7 @@
 namespace duckdb {
 
 class ClientContext;
+struct DBConfig;
 struct PgOverlayTableConfig;
 
 enum class ParquetHiveMode : uint8_t { AUTO = 0, ENABLED = 1, DISABLED = 2 };
@@ -131,6 +132,12 @@ public:
 	//! Computes the base directory before wildcards and trailing Hive key=value segments.
 	static string ComputeRootDir(const string &resolved_path);
 
+	//! Computes the tightest mounted local scope (strips wildcards only; preserves single files and Hive segments).
+	static string ComputeMountBasePath(const string &resolved_path);
+
+	//! Whitelists only the tightest mounted Parquet file or directory in sandbox mode.
+	static void AllowMountedPathInSandbox(DBConfig &config, const string &parquet_path, const string &parquet_root);
+
 	//! Serializes/deserializes hive_types map as JSON for table tag persistence.
 	static string SerializeHiveTypesJson(const unordered_map<string, string> &hive_types);
 	static unordered_map<string, string> DeserializeHiveTypesJson(const string &json);
@@ -140,7 +147,7 @@ private:
 
 	ParquetLoadedTable IntrospectSingleTable(ClientContext &context, const string &schema_name,
 	                                         const string &table_name, const string &source_path,
-	                                         const string &root_dir);
+	                                         const string &root_dir, vector<ParquetDiscoveredFile> pre_discovered = {});
 };
 
 //! Scans a mounted parquet:// dataset with Hive path pruning, cached footer min/max pruning, and snapshot caching.

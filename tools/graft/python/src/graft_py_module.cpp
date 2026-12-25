@@ -10,6 +10,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -141,11 +142,9 @@ void AllowMountedIcebergDirectories(DuckDB &db, Connection &con) {
 								db.instance->config.AddAllowedDirectory(local_loc);
 							}
 						}
-						if (!ocfg.parquet_root.empty()) {
-							auto local_loc = IcebergPathUtil::UriToLocalPath(ocfg.parquet_root);
-							if (!local_loc.empty() && local_loc.find("://") == string::npos) {
-								db.instance->config.AddAllowedDirectory(local_loc);
-							}
+						if (!ocfg.parquet_path.empty() || !ocfg.parquet_root.empty()) {
+							ParquetCatalogClient::AllowMountedPathInSandbox(db.instance->config, ocfg.parquet_path,
+							                                                ocfg.parquet_root);
 						}
 					});
 				});

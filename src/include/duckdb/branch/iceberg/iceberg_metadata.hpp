@@ -107,12 +107,12 @@ struct IcebergManifestPruner {
 	//! Returns false if column min/max/null bounds provably exclude all rows matching expr.
 	static bool ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type, const Value &lower,
 	                                 const Value &upper, bool has_bounds, bool has_value_count, int64_t value_count,
-	                                 bool has_null_count, int64_t null_count);
+	                                 bool has_null_count, int64_t null_count, bool may_have_nan = false);
 
 	//! Returns false if column min/max/null bounds provably exclude all rows matching a TableFilter.
 	static bool FilterMatchesBounds(const TableFilter &filter, const LogicalType &col_type, const Value &lower,
 	                                const Value &upper, bool has_bounds, bool has_value_count, int64_t value_count,
-	                                bool has_null_count, int64_t null_count);
+	                                bool has_null_count, int64_t null_count, bool may_have_nan = false);
 
 	//! Returns false if the data file's manifest bounds provably exclude all rows matching filters.
 	static bool FileMatchesFilters(ClientContext &context, const IcebergDataFile &file, const IcebergSchema &schema,

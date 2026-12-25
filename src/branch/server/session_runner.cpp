@@ -2,6 +2,7 @@
 
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -248,11 +249,9 @@ void GraftSessionRunner::ApplySandboxToSessionLocked(GraftSessionState &session)
 								db_instance.config.AddAllowedDirectory(local_loc);
 							}
 						}
-						if (!cfg.parquet_root.empty()) {
-							auto local_loc = IcebergPathUtil::UriToLocalPath(cfg.parquet_root);
-							if (!local_loc.empty() && local_loc.find("://") == string::npos) {
-								db_instance.config.AddAllowedDirectory(local_loc);
-							}
+						if (!cfg.parquet_path.empty() || !cfg.parquet_root.empty()) {
+							ParquetCatalogClient::AllowMountedPathInSandbox(db_instance.config, cfg.parquet_path,
+							                                                cfg.parquet_root);
 						}
 					});
 				});

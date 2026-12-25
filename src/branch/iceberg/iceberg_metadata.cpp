@@ -682,9 +682,11 @@ bool IsFloatNaN(const Value &v) {
 
 bool ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type, const Value &lower, const Value &upper,
                           bool has_bounds, bool has_value_count, int64_t value_count, bool has_null_count,
-                          int64_t null_count) {
+                          int64_t null_count, bool may_have_nan = false) {
 	bool all_null = has_value_count && has_null_count && value_count > 0 && null_count == value_count;
 	bool no_nulls = has_null_count && null_count == 0;
+	bool float_may_have_nan =
+	    may_have_nan && (col_type.id() == LogicalTypeId::FLOAT || col_type.id() == LogicalTypeId::DOUBLE);
 
 	if (BoundComparisonExpression::IsComparison(expr)) {
 		auto &cmp = expr.Cast<BoundFunctionExpression>();
@@ -709,14 +711,23 @@ bool ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type, c
 		case ExpressionType::COMPARE_EQUAL:
 			return !(c < lower || c > upper);
 		case ExpressionType::COMPARE_NOTEQUAL:
+			if (float_may_have_nan) {
+				return true;
+			}
 			return !(lower == upper && c == lower);
 		case ExpressionType::COMPARE_LESSTHAN:
 			return lower < c;
 		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
 			return lower <= c;
 		case ExpressionType::COMPARE_GREATERTHAN:
+			if (float_may_have_nan) {
+				return true;
+			}
 			return upper > c;
 		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			if (float_may_have_nan) {
+				return true;
+			}
 			return upper >= c;
 		default:
 			return true;
@@ -773,7 +784,7 @@ bool ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type, c
 		if (is_and) {
 			for (auto &child : conj.GetChildren()) {
 				if (!ExprCouldMatchBounds(*child, col_type, lower, upper, has_bounds, has_value_count, value_count,
-				                          has_null_count, null_count)) {
+				                          has_null_count, null_count, may_have_nan)) {
 					return false;
 				}
 			}
@@ -781,7 +792,7 @@ bool ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type, c
 		}
 		for (auto &child : conj.GetChildren()) {
 			if (ExprCouldMatchBounds(*child, col_type, lower, upper, has_bounds, has_value_count, value_count,
-			                         has_null_count, null_count)) {
+			                         has_null_count, null_count, may_have_nan)) {
 				return true;
 			}
 		}
@@ -1990,15 +2001,15 @@ void IcebergManifestCodec::WriteManifestList(const string &path, const vector<Ic
 bool IcebergManifestPruner::ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type,
                                                  const Value &lower, const Value &upper, bool has_bounds,
                                                  bool has_value_count, int64_t value_count, bool has_null_count,
-                                                 int64_t null_count) {
+                                                 int64_t null_count, bool may_have_nan) {
 	return duckdb::ExprCouldMatchBounds(expr, col_type, lower, upper, has_bounds, has_value_count, value_count,
-	                                    has_null_count, null_count);
+	                                    has_null_count, null_count, may_have_nan);
 }
 
 bool IcebergManifestPruner::FilterMatchesBounds(const TableFilter &filter, const LogicalType &col_type,
                                                 const Value &lower, const Value &upper, bool has_bounds,
                                                 bool has_value_count, int64_t value_count, bool has_null_count,
-                                                int64_t null_count) {
+                                                int64_t null_count, bool may_have_nan) {
 	const Expression *expr_ptr = nullptr;
 	unique_ptr<ExpressionFilter> owned_ef;
 	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
@@ -2012,7 +2023,7 @@ bool IcebergManifestPruner::FilterMatchesBounds(const TableFilter &filter, const
 		return true;
 	}
 	return duckdb::ExprCouldMatchBounds(*expr_ptr, col_type, lower, upper, has_bounds, has_value_count, value_count,
-	                                    has_null_count, null_count);
+	                                    has_null_count, null_count, may_have_nan);
 }
 
 bool IcebergManifestPruner::FileMatchesFilters(ClientContext &context, const IcebergDataFile &file,
@@ -2065,11 +2076,18 @@ bool IcebergManifestPruner::FileMatchesFilters(ClientContext &context, const Ice
 		int64_t vc = has_vc ? vcit->second : 0;
 		int64_t nc = has_nc ? ncit->second : 0;
 
+		bool may_have_nan = false;
+		if (col_def.Type().id() == LogicalTypeId::FLOAT || col_def.Type().id() == LogicalTypeId::DOUBLE) {
+			auto nan_it = file.nan_value_counts.find(fid);
+			may_have_nan = (nan_it == file.nan_value_counts.end()) ? true : (nan_it->second > 0);
+		}
+
 		if (!has_bounds && !has_vc && !has_nc) {
 			continue;
 		}
 
-		if (!FilterMatchesBounds(kv.Filter(), col_def.Type(), lower, upper, has_bounds, has_vc, vc, has_nc, nc)) {
+		if (!FilterMatchesBounds(kv.Filter(), col_def.Type(), lower, upper, has_bounds, has_vc, vc, has_nc, nc,
+		                         may_have_nan)) {
 			return false;
 		}
 	}

@@ -838,6 +838,391 @@ TEST_CASE("Parquet mount sandbox mode integration", "[parquet_overlay]") {
 		                              "SELECT * FROM export_branch_iceberg('main', " + SqlQuoteLiteral(out_ice) + ");");
 		REQUIRE(r5->HasError());
 	}
+
+	// Tight sandbox isolation: single Hive partition must NOT expose sibling partitions
+	{
+		string tenant_root = fs->JoinPath(root, "multi_tenant");
+		string alice_dir = fs->JoinPath(tenant_root, "tenant=alice");
+		string bob_dir = fs->JoinPath(tenant_root, "tenant=bob");
+		fs->CreateDirectoriesRecursive(alice_dir);
+		fs->CreateDirectoriesRecursive(bob_dir);
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 1 AS id, 'alice_ok' AS msg) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(alice_dir, "data.parquet")) + " (FORMAT PARQUET);");
+			ExecOk(gcon, "COPY (SELECT 2 AS id, 'bob_secret' AS msg) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(bob_dir, "secret.parquet")) + " (FORMAT PARQUET);");
+		}
+		DuckDB tenant_db(nullptr);
+		{
+			Connection sc(tenant_db);
+			ExecOk(sc, "MOUNT " + SqlQuoteLiteral("parquet://" + alice_dir + "?table=alice_tbl") + ";");
+		}
+		GraftSessionRunner trunner;
+		trunner.SetSandboxMode(true);
+		GraftSessionState tsession(tenant_db, 1);
+		REQUIRE(trunner.InitSession(tsession, "main").empty());
+
+		auto ok_res = trunner.ExecuteQuery(tsession, "SELECT msg FROM alice_tbl;");
+		REQUIRE_FALSE(ok_res->HasError());
+		REQUIRE(ok_res->RowCount() == 1);
+		REQUIRE(ok_res->Collection().GetValue(0, 0).ToString() == "alice_ok");
+
+		auto blocked_sibling = trunner.ExecuteQuery(
+		    tsession, "SELECT * FROM read_parquet(" + SqlQuoteLiteral(fs->JoinPath(bob_dir, "secret.parquet")) + ");");
+		REQUIRE(blocked_sibling->HasError());
+	}
+
+	// Tight sandbox isolation: single file mount must NOT expose other files in the same directory
+	{
+		string mixed_dir = fs->JoinPath(root, "mixed_single");
+		fs->CreateDirectoriesRecursive(mixed_dir);
+		string allowed_file = fs->JoinPath(mixed_dir, "prices.parquet");
+		string sibling_file = fs->JoinPath(mixed_dir, "secrets.parquet");
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 42 AS px) TO " + SqlQuoteLiteral(allowed_file) + " (FORMAT PARQUET);");
+			ExecOk(gcon,
+			       "COPY (SELECT 'top_secret' AS tok) TO " + SqlQuoteLiteral(sibling_file) + " (FORMAT PARQUET);");
+		}
+		DuckDB single_db(nullptr);
+		{
+			Connection sc(single_db);
+			ExecOk(sc, "MOUNT " + SqlQuoteLiteral("parquet://" + allowed_file + "?table=prices") + ";");
+		}
+		GraftSessionRunner srunner;
+		srunner.SetSandboxMode(true);
+		GraftSessionState ssession(single_db, 1);
+		REQUIRE(srunner.InitSession(ssession, "main").empty());
+
+		auto ok_res = srunner.ExecuteQuery(ssession, "SELECT px FROM prices;");
+		REQUIRE_FALSE(ok_res->HasError());
+		REQUIRE(ok_res->RowCount() == 1);
+		REQUIRE(ok_res->Collection().GetValue(0, 0).GetValue<int32_t>() == 42);
+
+		auto blocked_sibling =
+		    srunner.ExecuteQuery(ssession, "SELECT * FROM read_parquet(" + SqlQuoteLiteral(sibling_file) + ");");
+		REQUIRE(blocked_sibling->HasError());
+	}
+}
+
+TEST_CASE("Parquet review regressions: nested columns, NaN pruning, complex hive_types, cache isolation, and guards",
+          "[parquet_overlay]") {
+	auto fs = FileSystem::CreateLocal();
+	string root = MakeTempParquetDir("pq_regressions");
+
+	// 1. URI parser regressions: empty param error, malformed param, glob '?=...', '..' after glob, credential redact
+	{
+		REQUIRE_THROWS_WITH(ParquetUri::Parse("parquet:///tmp/a.parquet?table="), Catch::Contains("cannot be empty"));
+		REQUIRE_THROWS_WITH(ParquetUri::Parse("parquet:///tmp/a.parquet?key=id&foo"), Catch::Contains("Malformed"));
+		auto g0 = ParquetUri::Parse("parquet:///tmp/part_?.parquet");
+		REQUIRE(g0.raw_path == "/tmp/part_?.parquet");
+		REQUIRE(g0.is_glob);
+		auto g1 = ParquetUri::Parse("parquet:///tmp/part_?=1.parquet");
+		REQUIRE(g1.raw_path == "/tmp/part_?=1.parquet");
+		REQUIRE(g1.is_glob);
+		auto g2 = ParquetUri::Parse("parquet:///data/*/../x.parquet");
+		REQUIRE(g2.resolved_path == "/data/*/../x.parquet");
+		auto r1 = ParquetUri::Parse("parquet://https://alice:supersecret@example.com/data/a.parquet");
+		string redacted = r1.ToRedactedString();
+		REQUIRE_FALSE(StringUtil::Contains(redacted, "supersecret"));
+		REQUIRE(StringUtil::Contains(redacted, "https://***@example.com/data/a.parquet"));
+	}
+
+	// 2. Nested columns (STRUCT/LIST) and column containing ", " must never be falsely pruned on Parquet or Iceberg
+	{
+		string nested_dir = fs->JoinPath(root, "nested_src");
+		fs->CreateDirectoriesRecursive(nested_dir);
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon,
+			       "COPY (SELECT 1::INT AS id, ['a', 'b'] AS tags, {'k': 'x', 'v': 10} AS meta, 42::INT AS \"a, b\" "
+			       "UNION ALL "
+			       "SELECT 2::INT, NULL::VARCHAR[], NULL::STRUCT(k VARCHAR, v INT), 99::INT) TO " +
+			           SqlQuoteLiteral(fs->JoinPath(nested_dir, "part.parquet")) + " (FORMAT PARQUET);");
+		}
+		DuckDB db(fs->JoinPath(root, "nested.duckdb"));
+		Connection con(db);
+		ExecOk(con, "MOUNT " + SqlQuoteLiteral("parquet://" + nested_dir + "?table=nested_tbl&key=id,id") + ";");
+		// Duplicate ?key=id,id must be deduplicated
+		auto mt = con.Query("SELECT pk_columns FROM mounted_tables() WHERE table_name = 'nested_tbl';");
+		REQUIRE_FALSE(mt->HasError());
+		REQUIRE(mt->Collection().GetValue(0, 0).ToString() == "id");
+
+		// L1 footer pruning must NOT drop rows on nested columns or columns containing ", "
+		auto r_nn_tags = con.Query("SELECT COUNT(*) FROM nested_tbl WHERE tags IS NOT NULL;");
+		REQUIRE_FALSE(r_nn_tags->HasError());
+		REQUIRE(r_nn_tags->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+
+		auto r_nn_meta = con.Query("SELECT COUNT(*) FROM nested_tbl WHERE meta IS NOT NULL;");
+		REQUIRE_FALSE(r_nn_meta->HasError());
+		REQUIRE(r_nn_meta->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+
+		auto r_comma = con.Query("SELECT id FROM nested_tbl WHERE \"a, b\" = 42;");
+		REQUIRE_FALSE(r_comma->HasError());
+		REQUIRE(r_comma->RowCount() == 1);
+		REQUIRE(r_comma->Collection().GetValue(0, 0).GetValue<int32_t>() == 1);
+
+		// Export to Iceberg v2: nested IS NULL / IS NOT NULL must both return accurate counts (no fake null_count=0)
+		ExecOk(con, "COMMIT BRANCH 'init nested';");
+		string nested_ice = fs->JoinPath(root, "nested_ice");
+		ExecOk(con, "EXPORT BRANCH main TO ICEBERG " + SqlQuoteLiteral(nested_ice) + " TABLE 'nested_tbl';");
+
+		// Verify identifier field 'id' is marked required:true in Iceberg v2 metadata JSON
+		string meta_json = ReadRawFile(fs->JoinPath(fs->JoinPath(nested_ice, "metadata"), "v1.metadata.json"));
+		REQUIRE(StringUtil::Contains(meta_json, "\"identifier-field-ids\""));
+		REQUIRE(StringUtil::Contains(meta_json, "\"required\": true"));
+
+		DuckDB ice_db(nullptr);
+		Connection icon(ice_db);
+		ExecOk(icon, "MOUNT " + SqlQuoteLiteral("iceberg://" + nested_ice + "?table=nested_tbl") + ";");
+
+		auto ir1 = icon.Query("SELECT COUNT(*) FROM nested_tbl WHERE tags IS NULL;");
+		REQUIRE_FALSE(ir1->HasError());
+		REQUIRE(ir1->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+
+		auto ir2 = icon.Query("SELECT COUNT(*) FROM nested_tbl WHERE meta IS NULL;");
+		REQUIRE_FALSE(ir2->HasError());
+		REQUIRE(ir2->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+
+		auto ir3 = icon.Query("SELECT COUNT(*) FROM nested_tbl WHERE tags IS NOT NULL;");
+		REQUIRE_FALSE(ir3->HasError());
+		REQUIRE(ir3->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+	}
+
+	// 3. Complex/multi-word hive_types (DECIMAL(18,4) and TIMESTAMPTZ) under strict DISABLE_IMPLICIT_STRING
+	{
+		string ht_dir = fs->JoinPath(root, "complex_ht");
+		string part_dir = fs->JoinPath(ht_dir, "p=12.3456/ts=2025-01-01 00:00:00+00");
+		fs->CreateDirectoriesRecursive(part_dir);
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 1::INT AS id, 'ok' AS label) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(part_dir, "part.parquet")) + " (FORMAT PARQUET);");
+		}
+		DuckDB db(nullptr);
+		Connection con(db);
+		ExecOk(con, "SET table_function_identifier_conversion = 'DISABLE_IMPLICIT_STRING';");
+		ExecOk(con,
+		       "MOUNT " +
+		           SqlQuoteLiteral("parquet://" + ht_dir + "?table=ht_tbl&hive_types=p:DECIMAL(18,4),ts:TIMESTAMPTZ") +
+		           ";");
+		auto r = con.Query("SELECT id, p, typeof(p), typeof(ts) FROM ht_tbl WHERE p = 12.3456;");
+		REQUIRE_FALSE(r->HasError());
+		REQUIRE(r->RowCount() == 1);
+		REQUIRE(r->Collection().GetValue(0, 0).GetValue<int32_t>() == 1);
+		REQUIRE(r->Collection().GetValue(1, 0).ToString() == "12.3456");
+		REQUIRE(r->Collection().GetValue(2, 0).ToString() == "DECIMAL(18,4)");
+		REQUIRE(r->Collection().GetValue(3, 0).ToString() == "TIMESTAMP WITH TIME ZONE");
+	}
+
+	// 4. FLOAT/DOUBLE NaN pruning safety (!= and >) on both Parquet mount and exported Iceberg
+	{
+		string nan_dir = fs->JoinPath(root, "nan_src");
+		fs->CreateDirectoriesRecursive(nan_dir);
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			// File 1 has [1.0, NaN], File 2 has [1.0, 1.0]
+			ExecOk(gcon, "COPY (SELECT 1::INT AS id, 1.0::DOUBLE AS x UNION ALL SELECT 2::INT, 'NaN'::DOUBLE) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(nan_dir, "f1.parquet")) + " (FORMAT PARQUET);");
+			ExecOk(gcon, "COPY (SELECT 3::INT AS id, 1.0::DOUBLE AS x UNION ALL SELECT 4::INT, 1.0::DOUBLE) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(nan_dir, "f2.parquet")) + " (FORMAT PARQUET);");
+		}
+		DuckDB db(fs->JoinPath(root, "nan.duckdb"));
+		Connection con(db);
+		ExecOk(con, "MOUNT " + SqlQuoteLiteral("parquet://" + nan_dir + "?table=nan_tbl&key=id") + ";");
+		ExecOk(con, "COMMIT BRANCH 'init nan';");
+
+		// NaN != 1.0 and NaN > 5.0 are TRUE in DuckDB SQL -> row id=2 MUST be returned
+		auto r_ne = con.Query("SELECT id FROM nan_tbl WHERE x != 1.0;");
+		REQUIRE_FALSE(r_ne->HasError());
+		REQUIRE(r_ne->RowCount() == 1);
+		REQUIRE(r_ne->Collection().GetValue(0, 0).GetValue<int32_t>() == 2);
+
+		auto r_gt = con.Query("SELECT id FROM nan_tbl WHERE x > 5.0;");
+		REQUIRE_FALSE(r_gt->HasError());
+		REQUIRE(r_gt->RowCount() == 1);
+		REQUIRE(r_gt->Collection().GetValue(0, 0).GetValue<int32_t>() == 2);
+
+		// Export to Iceberg and re-verify NaN survival on != and >
+		string nan_ice = fs->JoinPath(root, "nan_ice");
+		ExecOk(con, "EXPORT BRANCH main TO ICEBERG " + SqlQuoteLiteral(nan_ice) + " TABLE 'nan_tbl';");
+		DuckDB ice_db(nullptr);
+		Connection icon(ice_db);
+		ExecOk(icon, "MOUNT " + SqlQuoteLiteral("iceberg://" + nan_ice + "?table=nan_tbl") + ";");
+
+		auto ir_ne = icon.Query("SELECT id FROM nan_tbl WHERE x != 1.0;");
+		REQUIRE_FALSE(ir_ne->HasError());
+		REQUIRE(ir_ne->RowCount() == 1);
+		REQUIRE(ir_ne->Collection().GetValue(0, 0).GetValue<int32_t>() == 2);
+
+		auto ir_gt = icon.Query("SELECT id FROM nan_tbl WHERE x > 5.0;");
+		REQUIRE_FALSE(ir_gt->HasError());
+		REQUIRE(ir_gt->RowCount() == 1);
+		REQUIRE(ir_gt->Collection().GetValue(0, 0).GetValue<int32_t>() == 2);
+	}
+
+	// 5. L2 ObjectCache key isolation across different ?hive_types= on the same path, plus physical+Hive alignment
+	{
+		string shared_dir = fs->JoinPath(root, "shared_hive");
+		fs->CreateDirectoriesRecursive(fs->JoinPath(shared_dir, "year=2025"));
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 100.0::DOUBLE AS px) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(fs->JoinPath(shared_dir, "year=2025"), "p.parquet")) +
+			                 " (FORMAT PARQUET);");
+		}
+		DuckDB db(nullptr);
+		Connection con(db);
+		ExecOk(con,
+		       "MOUNT " + SqlQuoteLiteral("parquet://" + shared_dir + "?table=t_str&hive_types=year:VARCHAR") + ";");
+		ExecOk(con, "MOUNT " + SqlQuoteLiteral("parquet://" + shared_dir + "?table=t_int") + ";");
+
+		auto rs = con.Query("SELECT year, typeof(year) FROM t_str;");
+		REQUIRE_FALSE(rs->HasError());
+		REQUIRE(rs->Collection().GetValue(0, 0).ToString() == "2025");
+		REQUIRE(rs->Collection().GetValue(1, 0).ToString() == "VARCHAR");
+
+		// Second table on same source_path must NOT collide with t_str's VARCHAR snapshot cache entry
+		auto ri = con.Query("SELECT year, typeof(year) FROM t_int;");
+		REQUIRE_FALSE(ri->HasError());
+		REQUIRE(ri->Collection().GetValue(0, 0).GetValue<int64_t>() == 2025);
+		REQUIRE(ri->Collection().GetValue(1, 0).ToString() == "BIGINT");
+
+		// Warm filtered scan on t_str serves from L2 cache with 0 disk files scanned
+		auto rf = con.Query("SELECT COUNT(*) FROM t_str WHERE px > 50.0;");
+		REQUIRE_FALSE(rf->HasError());
+		REQUIRE(rf->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+		auto st = con.Query("SELECT used_snapshot_cache, scanned_data_files FROM graft_parquet_scan_stats();");
+		REQUIRE_FALSE(st->HasError());
+		REQUIRE(st->Collection().GetValue(0, 0).GetValue<bool>() == true);
+		REQUIRE(st->Collection().GetValue(1, 0).GetValue<uint64_t>() == 0);
+
+		// Physical VARCHAR column overlapping numeric Hive dir (auto-cast would infer BIGINT) without explicit
+		// ?hive_types=
+		string phys_dir = fs->JoinPath(root, "phys_hive");
+		fs->CreateDirectoriesRecursive(fs->JoinPath(phys_dir, "symbol=600519"));
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT '600519'::VARCHAR AS symbol, 10.0::DOUBLE AS px) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(fs->JoinPath(phys_dir, "symbol=600519"), "p.parquet")) +
+			                 " (FORMAT PARQUET);");
+		}
+		ExecOk(con, "MOUNT " + SqlQuoteLiteral("parquet://" + phys_dir + "?table=t_phys") + ";");
+		auto rp = con.Query("SELECT symbol, typeof(symbol) FROM t_phys;");
+		REQUIRE_FALSE(rp->HasError());
+		REQUIRE(rp->Collection().GetValue(0, 0).ToString() == "600519");
+		REQUIRE(rp->Collection().GetValue(1, 0).ToString() == "VARCHAR");
+	}
+
+	// 6. Mixed root + Hive files under explicit hive_partitioning=true, plus case-insensitive multi-table TABLE filter
+	{
+		string mixed_hive = fs->JoinPath(root, "mixed_hive");
+		fs->CreateDirectoriesRecursive(fs->JoinPath(mixed_hive, "year=2025"));
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			// a.parquet sorts BEFORE year=2025/b.parquet
+			ExecOk(gcon, "COPY (SELECT 1::INT AS id) TO " + SqlQuoteLiteral(fs->JoinPath(mixed_hive, "a.parquet")) +
+			                 " (FORMAT PARQUET);");
+			ExecOk(gcon, "COPY (SELECT 2::INT AS id) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(fs->JoinPath(mixed_hive, "year=2025"), "b.parquet")) +
+			                 " (FORMAT PARQUET);");
+		}
+		DuckDB db(nullptr);
+		Connection con(db);
+		ExecOk(con, "MOUNT " + SqlQuoteLiteral("parquet://" + mixed_hive + "?table=mh&hive_types=year:INTEGER") + ";");
+		auto r = con.Query("SELECT id, year FROM mh ORDER BY id;");
+		REQUIRE_FALSE(r->HasError());
+		REQUIRE(r->RowCount() == 2);
+		REQUIRE(r->Collection().GetValue(1, 0).IsNull());
+		REQUIRE(r->Collection().GetValue(1, 1).GetValue<int32_t>() == 2025);
+
+		// Multi-table dir with mixed-case subdir "Trades" filtered by lowercase TABLE 'trades'
+		string mt_dir = fs->JoinPath(root, "ci_warehouse");
+		fs->CreateDirectoriesRecursive(fs->JoinPath(mt_dir, "Trades"));
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 7::INT AS tid) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(fs->JoinPath(mt_dir, "Trades"), "p.parquet")) +
+			                 " (FORMAT PARQUET);");
+		}
+		ExecOk(con, "SELECT * FROM mount_source(" + SqlQuoteLiteral("parquet://" + mt_dir) + ", '', 'trades');");
+		auto tr = con.Query("SELECT tid FROM Trades;");
+		REQUIRE_FALSE(tr->HasError());
+		REQUIRE(tr->RowCount() == 1);
+		REQUIRE(tr->Collection().GetValue(0, 0).GetValue<int32_t>() == 7);
+	}
+
+	// 7. EXPORT BRANCH path traversal guard ('..'), dropped-table active-branch guard, duplicate PARTITION BY,
+	// pre-existing files
+	{
+		string src_dir = fs->JoinPath(root, "guard_src");
+		CreateHiveBarsDataset(src_dir);
+		DuckDB db(fs->JoinPath(root, "guard_ext.duckdb"));
+		Connection con(db);
+		ExecOk(con, "MOUNT " + SqlQuoteLiteral("parquet://" + src_dir + "?table=bars&key=symbol,dt") + ";");
+		ExecOk(con, "COMMIT BRANCH 'init guard';");
+
+		// '..' path traversal attempting to write into mounted source dir MUST be rejected
+		string sneaky = fs->JoinPath(fs->JoinPath(root, "other_dir"), "../guard_src/evil.parquet");
+		ExecErrorContains(con, "EXPORT BRANCH main TO PARQUET " + SqlQuoteLiteral(sneaky) + " TABLE 'bars';",
+		                  "refusing to export into mounted read-only parquet");
+
+		// Duplicate PARTITION BY column MUST be rejected
+		string dup_out = fs->JoinPath(root, "dup_part_out");
+		ExecErrorContains(con,
+		                  "EXPORT BRANCH main TO PARQUET " + SqlQuoteLiteral(dup_out) +
+		                      " TABLE 'bars' PARTITION BY (year, year);",
+		                  "duplicate partition column");
+
+		// Dropping table on a branch must NOT allow exporting that branch into main's mounted source dir
+		ExecOk(con, "CREATE TABLE local_keep (k INT PRIMARY KEY);");
+		ExecOk(con, "INSERT INTO local_keep VALUES (1);");
+		ExecOk(con, "CREATE BRANCH drop_br;");
+		ExecOk(con, "USE BRANCH drop_br;");
+		ExecOk(con, "DROP TABLE bars;");
+		ExecOk(con, "COMMIT BRANCH 'dropped bars';");
+		ExecOk(con, "USE BRANCH main;");
+		ExecErrorContains(con, "EXPORT BRANCH drop_br TO PARQUET " + SqlQuoteLiteral(src_dir) + " TABLE 'local_keep';",
+		                  "refusing to export into mounted read-only parquet");
+
+		// Partitioned Parquet export into a dir with an existing stale .parquet file counts ONLY newly written files
+		string pre_dir = fs->JoinPath(root, "pre_existing_pq");
+		fs->CreateDirectoriesRecursive(pre_dir);
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 999 AS stale) TO " + SqlQuoteLiteral(fs->JoinPath(pre_dir, "stale.parquet")) +
+			                 " (FORMAT PARQUET);");
+		}
+		auto ex_res = con.Query("EXPORT BRANCH main TO PARQUET " + SqlQuoteLiteral(pre_dir) +
+		                        " TABLE 'bars' PARTITION BY (year);");
+		REQUIRE_FALSE(ex_res->HasError());
+		REQUIRE(ex_res->Collection().GetValue(3, 0).GetValue<uint64_t>() == 8);
+		REQUIRE(ex_res->Collection().GetValue(4, 0).GetValue<uint64_t>() == 2);
+
+		// Iceberg export into a dir whose data/ already contains parquet files MUST be rejected
+		string dirty_ice = fs->JoinPath(root, "dirty_ice");
+		fs->CreateDirectoriesRecursive(fs->JoinPath(dirty_ice, "data"));
+		{
+			DuckDB gen_db(nullptr);
+			Connection gcon(gen_db);
+			ExecOk(gcon, "COPY (SELECT 1 AS x) TO " +
+			                 SqlQuoteLiteral(fs->JoinPath(fs->JoinPath(dirty_ice, "data"), "old.parquet")) +
+			                 " (FORMAT PARQUET);");
+		}
+		ExecErrorContains(con, "EXPORT BRANCH main TO ICEBERG " + SqlQuoteLiteral(dirty_ice) + " TABLE 'bars';",
+		                  "already contains parquet files");
+	}
 }
 
 } // namespace duckdb

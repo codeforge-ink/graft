@@ -95,6 +95,8 @@ struct ParquetRowGroupColStat {
 	int64_t num_values = 0;
 	bool has_null_count = false;
 	int64_t null_count = 0;
+	bool has_nan_count = false;
+	int64_t nan_count = 0;
 	bool has_min_value = false;
 	string min_value;
 	bool has_max_value = false;
@@ -276,8 +278,8 @@ ParquetFileStatsInfo InspectParquetFileStatsCached(ClientContext &context, uniqu
 	if (!pq_conn) {
 		pq_conn = make_uniq<Connection>(Connection::CreateInternal(*context.db));
 	}
-	string sql = "SELECT row_group_id, path_in_schema, num_values, stats_null_count, stats_min_value, stats_max_value, "
-	             "stats_min, stats_max, min_is_exact, max_is_exact FROM parquet_metadata(" +
+	string sql = "SELECT row_group_id, path_in_schema, num_values, stats_null_count, stats_nan_count, stats_min_value, "
+	             "stats_max_value, stats_min, stats_max, min_is_exact, max_is_exact FROM parquet_metadata(" +
 	             SqlEscapeStr(file.path) + ");";
 	auto res = pq_conn->Query(sql);
 	if (res->HasError()) {
@@ -290,12 +292,13 @@ ParquetFileStatsInfo InspectParquetFileStatsCached(ClientContext &context, uniqu
 		auto paths = chunk.data[1].Values<string_t>();
 		auto num_vals = chunk.data[2].Values<int64_t>();
 		auto null_cnts = chunk.data[3].Values<int64_t>();
-		auto min_vals = chunk.data[4].Values<string_t>();
-		auto max_vals = chunk.data[5].Values<string_t>();
-		auto leg_mins = chunk.data[6].Values<string_t>();
-		auto leg_maxs = chunk.data[7].Values<string_t>();
-		auto min_ex = chunk.data[8].Values<bool>();
-		auto max_ex = chunk.data[9].Values<bool>();
+		auto nan_cnts = chunk.data[4].Values<int64_t>();
+		auto min_vals = chunk.data[5].Values<string_t>();
+		auto max_vals = chunk.data[6].Values<string_t>();
+		auto leg_mins = chunk.data[7].Values<string_t>();
+		auto leg_maxs = chunk.data[8].Values<string_t>();
+		auto min_ex = chunk.data[9].Values<bool>();
+		auto max_ex = chunk.data[10].Values<bool>();
 
 		for (idx_t r = 0; r < chunk.size(); r++) {
 			if (!rg_ids[r].IsValid() || !paths[r].IsValid()) {
@@ -325,6 +328,10 @@ ParquetFileStatsInfo InspectParquetFileStatsCached(ClientContext &context, uniqu
 			if (null_cnts[r].IsValid()) {
 				st.has_null_count = true;
 				st.null_count = null_cnts[r].GetValue();
+			}
+			if (nan_cnts[r].IsValid()) {
+				st.has_nan_count = true;
+				st.nan_count = nan_cnts[r].GetValue();
 			}
 			if (min_vals[r].IsValid()) {
 				st.has_min_value = true;
@@ -393,6 +400,28 @@ bool IsFixedWidthStatsSafeType(LogicalTypeId id) {
 	}
 }
 
+bool IsLegacyStatsSafeType(LogicalTypeId id) {
+	switch (id) {
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		return true;
+	default:
+		return false;
+	}
+}
+
 struct ActiveColumnFilter {
 	string col_name;
 	string lower_col;
@@ -424,7 +453,7 @@ bool FileMatchesHiveFilters(ClientContext &context, const ParquetDiscoveredFile 
 		}
 		bool is_null = hive_val.IsNull();
 		if (!IcebergManifestPruner::FilterMatchesBounds(*hf.filter, hf.col_type, hive_val, hive_val, !is_null, true, 1,
-		                                                true, is_null ? 1 : 0)) {
+		                                                true, is_null ? 1 : 0, false)) {
 			return false;
 		}
 	}
@@ -441,18 +470,37 @@ bool FileMatchesFooterStatsFilters(ClientContext &context, unique_ptr<Connection
 		return false;
 	}
 
+	bool loaded_file_schema = false;
+	ParquetFileSchemaInfo file_schema;
+	auto is_column_absent_in_file = [&](const string &lower_col) -> bool {
+		if (!loaded_file_schema) {
+			file_schema = InspectParquetFileSchemaCached(context, pq_conn, file);
+			loaded_file_schema = true;
+		}
+		return file_schema.lower_to_exact_name.find(lower_col) == file_schema.lower_to_exact_name.end();
+	};
+
 	// File survives if AT LEAST ONE row group could match all data filters.
 	for (idx_t rg = 0; rg < fstats.num_row_groups; rg++) {
 		bool rg_possible = true;
 		for (auto &df : data_filters) {
+			if (df.col_type.IsNested()) {
+				continue;
+			}
 			auto cit = fstats.col_rg_stats.find(df.lower_col);
-			if (cit == fstats.col_rg_stats.end() || rg >= cit->second.size()) {
-				// Column missing in this file (schema evolution via union_by_name) -> treated as all NULL.
+			if (cit == fstats.col_rg_stats.end()) {
+				// Only treat as all-NULL when the column is genuinely absent from this file's top-level schema.
+				if (!is_column_absent_in_file(df.lower_col)) {
+					continue;
+				}
 				if (!IcebergManifestPruner::FilterMatchesBounds(*df.filter, df.col_type, Value(), Value(), false, true,
-				                                                1, true, 1)) {
+				                                                1, true, 1, false)) {
 					rg_possible = false;
 					break;
 				}
+				continue;
+			}
+			if (rg >= cit->second.size()) {
 				continue;
 			}
 			const auto &st = cit->second[rg];
@@ -465,17 +513,20 @@ bool FileMatchesFooterStatsFilters(ClientContext &context, unique_ptr<Connection
 			Value upper;
 			bool has_bounds = false;
 			bool is_var_len = (df.col_type.id() == LogicalTypeId::VARCHAR || df.col_type.id() == LogicalTypeId::BLOB);
+			bool is_float = (df.col_type.id() == LogicalTypeId::FLOAT || df.col_type.id() == LogicalTypeId::DOUBLE);
+			bool may_have_nan = is_float && (!st.has_nan_count || st.nan_count > 0);
 
 			string raw_min;
 			string raw_max;
 			bool got_raw = false;
 			if (st.has_min_value && st.has_max_value) {
-				if (!is_var_len || ((!st.min_exact_set || st.min_is_exact) && (!st.max_exact_set || st.max_is_exact))) {
+				// Match DuckDB's conservative rule: string/blob bounds require explicit exactness flags.
+				if (!is_var_len || (st.min_exact_set && st.min_is_exact && st.max_exact_set && st.max_is_exact)) {
 					raw_min = st.min_value;
 					raw_max = st.max_value;
 					got_raw = true;
 				}
-			} else if (IsFixedWidthStatsSafeType(df.col_type.id()) && st.has_legacy_min && st.has_legacy_max) {
+			} else if (IsLegacyStatsSafeType(df.col_type.id()) && st.has_legacy_min && st.has_legacy_max) {
 				raw_min = st.legacy_min;
 				raw_max = st.legacy_max;
 				got_raw = true;
@@ -505,7 +556,7 @@ bool FileMatchesFooterStatsFilters(ClientContext &context, unique_ptr<Connection
 				continue;
 			}
 			if (!IcebergManifestPruner::FilterMatchesBounds(*df.filter, df.col_type, lower, upper, has_bounds, has_vc,
-			                                                vc, has_nc, nc)) {
+			                                                vc, has_nc, nc, may_have_nan)) {
 				rg_possible = false;
 				break;
 			}
@@ -531,7 +582,7 @@ string BuildHiveTypesOptionSql(const unordered_map<string, string> &hive_types,
 	for (auto &hc : active_hive_cols) {
 		auto it = lower_types.find(StringUtil::Lower(hc));
 		string type_str = (it != lower_types.end()) ? it->second : "VARCHAR";
-		items.push_back(SqlEscapeStr(hc) + ": " + type_str);
+		items.push_back(SqlEscapeStr(hc) + ": " + SqlEscapeStr(type_str));
 	}
 	return ", hive_types={" + StringUtil::Join(items, ", ") + "}";
 }
@@ -834,9 +885,23 @@ void ParquetScanEngine::AcquireDatasetForScan(ClientContext &context, const PgOv
 	}
 
 	string fingerprint = ParquetCatalogClient::ComputeFingerprint(files);
-	string snap_key = StringUtil::Format(
-	    "graft_pq_snap_cdc|%s|hive=%d|union=%d|fp=%s", IcebergPathUtil::CanonicalizePathKey(source_path),
-	    cfg.parquet_hive_partitioning ? 1 : 0, cfg.parquet_union_by_name ? 1 : 0, fingerprint);
+	auto pg_col_types = resolve_col_types(cfg.pg_columns);
+	string schema_sig;
+	schema_sig.reserve(cfg.pg_columns.size() * 24);
+	for (idx_t i = 0; i < cfg.pg_columns.size(); i++) {
+		if (i > 0) {
+			schema_sig.push_back(',');
+		}
+		schema_sig += StringUtil::Lower(cfg.pg_columns[i]);
+		schema_sig.push_back(':');
+		schema_sig += pg_col_types[i].ToString();
+	}
+	string hive_types_sig = ParquetCatalogClient::SerializeHiveTypesJson(cfg.parquet_hive_types);
+	string snap_key =
+	    StringUtil::Format("graft_pq_snap_cdc|%s|root=%s|hive=%d|ht=%s|union=%d|schema=%s|fp=%s",
+	                       IcebergPathUtil::CanonicalizePathKey(source_path),
+	                       IcebergPathUtil::CanonicalizePathKey(root_dir), cfg.parquet_hive_partitioning ? 1 : 0,
+	                       hive_types_sig, cfg.parquet_union_by_name ? 1 : 0, schema_sig, fingerprint);
 	auto &obj_cache = ObjectCache::GetObjectCache(context);
 
 	if (HasStaticNonOptionalFiltersLocal(filters)) {
@@ -895,7 +960,29 @@ void ParquetScanEngine::AcquireDatasetForScan(ClientContext &context, const PgOv
 			}
 		}
 
-		// L1: Cached Parquet footer min/max/null row-group pruning on surviving files.
+		if (after_hive.empty()) {
+			auto fetch_types = resolve_col_types(fetch_cols);
+			out_result.collection = make_shared_ptr<ColumnDataCollection>(
+			    BufferManager::GetBufferManager(context), fetch_types, ColumnDataCollectionLifetime::REGULAR);
+			out_result.cache_pin.reset();
+			out_result.column_names = fetch_cols;
+			record_stats();
+			return;
+		}
+
+		// If full dataset snapshot is already warm in ObjectCache, serve zero-I/O before reading file footers.
+		if (auto cached = obj_cache.Get<ParquetSnapshotDataCacheEntry>(snap_key)) {
+			ParquetCacheMetrics::RecordSnapshotDataHit();
+			stats.scanned_data_files = 0;
+			stats.used_snapshot_cache = true;
+			out_result.collection = cached->collection;
+			out_result.cache_pin = cached;
+			out_result.column_names = cached->column_names;
+			record_stats();
+			return;
+		}
+
+		// L1: Cached Parquet footer min/max/null/nan row-group pruning on surviving files.
 		unique_ptr<Connection> pq_conn;
 		vector<const ParquetDiscoveredFile *> surviving_files;
 		surviving_files.reserve(after_hive.size());
@@ -914,17 +1001,6 @@ void ParquetScanEngine::AcquireDatasetForScan(ClientContext &context, const PgOv
 			    BufferManager::GetBufferManager(context), fetch_types, ColumnDataCollectionLifetime::REGULAR);
 			out_result.cache_pin.reset();
 			out_result.column_names = fetch_cols;
-			record_stats();
-			return;
-		}
-
-		// If full dataset snapshot is already warm in ObjectCache, serve zero-I/O from cache.
-		if (auto cached = obj_cache.Get<ParquetSnapshotDataCacheEntry>(snap_key)) {
-			ParquetCacheMetrics::RecordSnapshotDataHit();
-			stats.used_snapshot_cache = true;
-			out_result.collection = cached->collection;
-			out_result.cache_pin = cached;
-			out_result.column_names = cached->column_names;
 			record_stats();
 			return;
 		}

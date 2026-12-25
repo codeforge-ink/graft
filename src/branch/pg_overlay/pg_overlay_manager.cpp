@@ -204,7 +204,7 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 	vector<PgMountTableResult> results;
 	for (idx_t tbl_idx = 0; tbl_idx < up_tables.size(); tbl_idx++) {
 		auto &up_tbl = up_tables[tbl_idx];
-		if (!table_filter.empty() && up_tbl.table_name != table_filter) {
+		if (!table_filter.empty() && !StringUtil::CIEquals(up_tbl.table_name, table_filter)) {
 			continue;
 		}
 		if (up_tbl.columns.empty()) {
@@ -227,9 +227,9 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 		create_info->tags[PgOverlayTagKeys::CONN_STR] = redacted_uri;
 		create_info->tags[PgOverlayTagKeys::PG_SCHEMA] = up_tbl.schema_name;
 		create_info->tags[PgOverlayTagKeys::PG_TABLE] = up_tbl.table_name;
-		create_info->tags[PgOverlayTagKeys::PK_COLS] = StringUtil::Join(up_tbl.primary_key_columns, ",");
-		create_info->tags[PgOverlayTagKeys::PG_COLS] = StringUtil::Join(up_col_names, ",");
-		create_info->tags[PgOverlayTagKeys::NATIVE_TYPES] = StringUtil::Join(up_native_types, ",");
+		create_info->tags[PgOverlayTagKeys::PK_COLS] = detail::SerializeTagStringList(up_tbl.primary_key_columns);
+		create_info->tags[PgOverlayTagKeys::PG_COLS] = detail::SerializeTagStringList(up_col_names);
+		create_info->tags[PgOverlayTagKeys::NATIVE_TYPES] = detail::SerializeTagStringList(up_native_types);
 		if (params.engine == UpstreamEngineType::ICEBERG && tbl_idx < iceberg_extras.size()) {
 			auto &ex = iceberg_extras[tbl_idx];
 			create_info->tags[PgOverlayTagKeys::ICEBERG_TABLE_LOC] = ex.table_loc;
@@ -245,7 +245,8 @@ vector<PgMountTableResult> PgOverlayManager::MountPg(ClientContext &context, con
 			create_info->tags[PgOverlayTagKeys::PARQUET_ROOT] = ex.root_dir;
 			create_info->tags[PgOverlayTagKeys::PARQUET_HIVE_MODE] = ex.hive_enabled ? "1" : "0";
 			if (!ex.hive_columns.empty()) {
-				create_info->tags[PgOverlayTagKeys::PARQUET_HIVE_COLS] = StringUtil::Join(ex.hive_columns, ",");
+				create_info->tags[PgOverlayTagKeys::PARQUET_HIVE_COLS] =
+				    detail::SerializeTagStringList(ex.hive_columns);
 			}
 			auto ht_json = ParquetCatalogClient::SerializeHiveTypesJson(ex.hive_types);
 			if (!ht_json.empty()) {
@@ -480,7 +481,7 @@ PgMountTableResult PgOverlayManager::SetTableKey(ClientContext &context, const s
 		throw InvalidInputException("set_table_key requires at least one key column name");
 	}
 
-	table.tags[PgOverlayTagKeys::PK_COLS] = StringUtil::Join(resolved_keys, ",");
+	table.tags[PgOverlayTagKeys::PK_COLS] = detail::SerializeTagStringList(resolved_keys);
 	auto cfg = PgOverlayHelpers::ParseConfig(table);
 	PgMountTableResult r;
 	r.table_name = cfg.local_table_name;

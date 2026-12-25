@@ -69,19 +69,23 @@ string DeriveStemName(const string &filename) {
 }
 
 string ComputeRelativePath(const string &full_path, const string &root_dir) {
-	string norm_full = NormalizeSlashesLocal(full_path);
-	string norm_root = NormalizeSlashesLocal(root_dir);
-	while (norm_root.size() > 1 && norm_root.back() == '/') {
-		norm_root.pop_back();
-	}
+	string norm_full = IcebergPathUtil::UriToLocalPath(full_path);
+	string norm_root = IcebergPathUtil::UriToLocalPath(root_dir);
 	if (norm_root.empty()) {
 		return norm_full;
 	}
-	string cmp_full = IcebergPathUtil::CanonicalizePathKey(norm_full);
-	string cmp_root = IcebergPathUtil::CanonicalizePathKey(norm_root);
-	if (cmp_full.size() > cmp_root.size() && StringUtil::StartsWith(cmp_full, cmp_root) &&
-	    cmp_full[cmp_root.size()] == '/') {
-		return norm_full.substr(cmp_root.size() + 1);
+	if (norm_root == "/") {
+		return (!norm_full.empty() && norm_full[0] == '/') ? norm_full.substr(1) : norm_full;
+	}
+	if (norm_full.size() > norm_root.size() && norm_full[norm_root.size()] == '/') {
+#ifdef _WIN32
+		bool prefix_match = StringUtil::CIEquals(norm_full.substr(0, norm_root.size()), norm_root);
+#else
+		bool prefix_match = (norm_full.compare(0, norm_root.size(), norm_root) == 0);
+#endif
+		if (prefix_match) {
+			return norm_full.substr(norm_root.size() + 1);
+		}
 	}
 	return IcebergPathUtil::BaseName(norm_full);
 }
@@ -289,8 +293,9 @@ ParquetCatalogClient::ParquetCatalogClient(const ParquetUri &uri_p) : uri(uri_p)
 
 ParquetLoadedTable ParquetCatalogClient::IntrospectSingleTable(ClientContext &context, const string &schema_name,
                                                                const string &table_name, const string &source_path,
-                                                               const string &root_dir) {
-	auto files = DiscoverFiles(source_path, root_dir, &context);
+                                                               const string &root_dir,
+                                                               vector<ParquetDiscoveredFile> pre_discovered) {
+	auto files = pre_discovered.empty() ? DiscoverFiles(source_path, root_dir, &context) : std::move(pre_discovered);
 	if (files.empty()) {
 		throw IOException("No Parquet files matched \"%s\"", source_path);
 	}
@@ -298,7 +303,24 @@ ParquetLoadedTable ParquetCatalogClient::IntrospectSingleTable(ClientContext &co
 	// Determine whether Hive partitioning is active and collect ordered partition key names.
 	bool hive_enabled = false;
 	vector<string> hive_cols;
-	if (uri.hive_mode != ParquetHiveMode::DISABLED) {
+	if (uri.hive_mode == ParquetHiveMode::ENABLED) {
+		unordered_set<string> seen_hive;
+		for (auto &f : files) {
+			for (auto &s : f.hive_segments) {
+				auto lk = StringUtil::Lower(s.first);
+				if (seen_hive.insert(lk).second) {
+					hive_cols.push_back(s.first);
+				}
+			}
+		}
+		if (!hive_cols.empty()) {
+			hive_enabled = true;
+		} else if (!uri.hive_types.empty()) {
+			throw InvalidInputException("Parquet URI specified hive_types, but no Hive partition directories were "
+			                            "found under \"%s\"",
+			                            root_dir);
+		}
+	} else if (uri.hive_mode == ParquetHiveMode::AUTO) {
 		const auto &first_segs = files[0].hive_segments;
 		if (!first_segs.empty()) {
 			bool all_consistent = true;
@@ -327,33 +349,20 @@ ParquetLoadedTable ParquetCatalogClient::IntrospectSingleTable(ClientContext &co
 				for (auto &s : first_segs) {
 					hive_cols.push_back(s.first);
 				}
-			} else if (uri.hive_mode == ParquetHiveMode::ENABLED) {
-				// Explicit hive_partitioning=true: collect union of discovered Hive keys in first-seen order.
-				hive_enabled = true;
-				unordered_set<string> seen_hive;
-				for (auto &f : files) {
-					for (auto &s : f.hive_segments) {
-						auto lk = StringUtil::Lower(s.first);
-						if (seen_hive.insert(lk).second) {
-							hive_cols.push_back(s.first);
-						}
-					}
-				}
 			}
-		} else if (!uri.hive_types.empty()) {
-			throw InvalidInputException("Parquet URI specified hive_types, but no Hive partition directories were "
-			                            "found under \"%s\"",
-			                            root_dir);
 		}
 	}
 
 	// Resolve effective Hive partition column types.
 	unordered_map<string, LogicalType> hive_col_types;
 	unordered_map<string, string> resolved_hive_type_strs;
+	unordered_set<string> explicit_hive_override_lower;
 	if (hive_enabled) {
 		unordered_map<string, string> lower_override_types;
 		for (auto &kv : uri.hive_types) {
-			lower_override_types[StringUtil::Lower(kv.first)] = kv.second;
+			auto lk = StringUtil::Lower(kv.first);
+			lower_override_types[lk] = kv.second;
+			explicit_hive_override_lower.insert(lk);
 		}
 		unordered_set<string> detected_lower;
 		for (auto &hc : hive_cols) {
@@ -405,7 +414,6 @@ ParquetLoadedTable ParquetCatalogClient::IntrospectSingleTable(ClientContext &co
 	loaded.root_dir = root_dir;
 	loaded.hive_enabled = hive_enabled;
 	loaded.hive_columns = hive_cols;
-	loaded.hive_types = std::move(resolved_hive_type_strs);
 	loaded.union_by_name = uri.union_by_name;
 	loaded.files = std::move(files);
 
@@ -429,13 +437,13 @@ ParquetLoadedTable ParquetCatalogClient::IntrospectSingleTable(ClientContext &co
 			auto lh = StringUtil::Lower(hc);
 			auto it = lower_col_idx.find(lh);
 			if (it != lower_col_idx.end()) {
-				// If user explicitly provided hive_types override, align the column type.
-				for (auto &ov : uri.hive_types) {
-					if (StringUtil::CIEquals(ov.first, hc)) {
-						loaded.columns[it->second].duck_type = hive_col_types[hc];
-						loaded.columns[it->second].native_type_name = StringUtil::Lower(hive_col_types[hc].ToString());
-						break;
-					}
+				if (explicit_hive_override_lower.count(lh)) {
+					loaded.columns[it->second].duck_type = hive_col_types[hc];
+					loaded.columns[it->second].native_type_name = StringUtil::Lower(hive_col_types[hc].ToString());
+					loaded.columns[it->second].is_binary = (hive_col_types[hc].id() == LogicalTypeId::BLOB);
+				} else {
+					// Reconcile persisted hive_types with the physical Parquet column type.
+					resolved_hive_type_strs[hc] = loaded.columns[it->second].duck_type.ToString();
 				}
 				continue;
 			}
@@ -449,14 +457,19 @@ ParquetLoadedTable ParquetCatalogClient::IntrospectSingleTable(ClientContext &co
 			loaded.columns.push_back(std::move(cm));
 		}
 	}
+	loaded.hive_types = std::move(resolved_hive_type_strs);
 
-	// Resolve and validate ?key= logical primary key columns (supports Hive partition columns).
+	// Resolve, validate, and deduplicate ?key= logical primary key columns (supports Hive partition columns).
+	unordered_set<string> seen_pk_lower;
 	for (auto &kc : uri.key_columns) {
-		auto it = lower_col_idx.find(StringUtil::Lower(kc));
+		auto lk = StringUtil::Lower(kc);
+		auto it = lower_col_idx.find(lk);
 		if (it == lower_col_idx.end()) {
 			throw InvalidInputException("Parquet MOUNT key column \"%s\" not found in table \"%s\"", kc, table_name);
 		}
-		loaded.primary_key_columns.push_back(loaded.columns[it->second].name);
+		if (seen_pk_lower.insert(lk).second) {
+			loaded.primary_key_columns.push_back(loaded.columns[it->second].name);
+		}
 	}
 
 	return loaded;
@@ -548,7 +561,7 @@ vector<ParquetLoadedTable> ParquetCatalogClient::IntrospectTables(ClientContext 
 		if (sub_files.empty()) {
 			continue;
 		}
-		tables.push_back(IntrospectSingleTable(context, eff_schema, sub, sub_path, sub_path));
+		tables.push_back(IntrospectSingleTable(context, eff_schema, sub, sub_path, sub_path, std::move(sub_files)));
 	}
 
 	if (tables.empty()) {

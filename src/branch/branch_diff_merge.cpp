@@ -2373,40 +2373,50 @@ static string SqlEscapeExportStr(const string &s) {
 	return "'" + StringUtil::Replace(s, "'", "''") + "'";
 }
 
-static string ResolveExportOutputPath(const string &raw_out) {
+static string ResolveExportOutputPath(ClientContext &context, const string &raw_out) {
 	string trimmed = raw_out;
 	StringUtil::Trim(trimmed);
 	if (trimmed.empty()) {
 		throw InvalidInputException("EXPORT BRANCH output path cannot be empty");
 	}
 	string norm = IcebergPathUtil::UriToLocalPath(trimmed);
-	bool is_remote = (norm.find("://") != string::npos);
-	if (is_remote) {
+	if (norm.find("://") != string::npos) {
 		return norm;
 	}
-	bool is_abs = (!norm.empty() && norm[0] == '/') ||
-	              (norm.size() >= 2 && ((norm[0] >= 'a' && norm[0] <= 'z') || (norm[0] >= 'A' && norm[0] <= 'Z')) &&
-	               norm[1] == ':');
-	if (!is_abs) {
-		norm = IcebergPathUtil::JoinPath(FileSystem::GetWorkingDirectory(), norm);
-	}
-	return IcebergPathUtil::UriToLocalPath(norm);
+	auto &fs = FileSystem::GetFileSystem(context);
+	string canon = fs.CanonicalizePath(norm);
+	return IcebergPathUtil::UriToLocalPath(canon);
 }
 
-static bool CanonicalPathsOverlap(const string &a_in, const string &b_in) {
-	if (a_in.empty() || b_in.empty()) {
-		return false;
+static string CanonicalizeOverlapTarget(ClientContext &context, const string &path_in) {
+	if (path_in.empty()) {
+		return "";
 	}
-	string a = IcebergPathUtil::CanonicalizePathKey(a_in);
-	string b = IcebergPathUtil::CanonicalizePathKey(b_in);
+	string norm = IcebergPathUtil::UriToLocalPath(path_in);
+	if (norm.empty()) {
+		return "";
+	}
+	if (norm.find("://") == string::npos) {
+		auto &fs = FileSystem::GetFileSystem(context);
+		norm = IcebergPathUtil::UriToLocalPath(fs.CanonicalizePath(norm));
+	}
+	return IcebergPathUtil::CanonicalizePathKey(norm);
+}
+
+static bool CanonicalPathsOverlap(ClientContext &context, const string &a_in, const string &b_in) {
+	string a = CanonicalizeOverlapTarget(context, a_in);
+	string b = CanonicalizeOverlapTarget(context, b_in);
 	if (a.empty() || b.empty()) {
 		return false;
+	}
+	if (a == "/" || b == "/") {
+		return true;
 	}
 	return a == b || StringUtil::StartsWith(a, b + "/") || StringUtil::StartsWith(b, a + "/");
 }
 
 static void
-ValidateExportOutputNotOverlappingMountedParquet(const string &abs_output,
+ValidateExportOutputNotOverlappingMountedParquet(ClientContext &context, const string &abs_output,
                                                  const unordered_map<string, optional_ptr<DuckTableEntry>> &tables) {
 	for (auto &kv : tables) {
 		auto &tbl = *kv.second;
@@ -2417,14 +2427,22 @@ ValidateExportOutputNotOverlappingMountedParquet(const string &abs_output,
 		if (cfg.engine != UpstreamEngineType::PARQUET) {
 			continue;
 		}
-		if (CanonicalPathsOverlap(abs_output, cfg.parquet_root) ||
-		    (!ParquetCatalogClient::HasGlobWildcards(cfg.parquet_path) &&
-		     CanonicalPathsOverlap(abs_output, cfg.parquet_path))) {
+		string mount_base =
+		    !cfg.parquet_path.empty() ? ParquetCatalogClient::ComputeMountBasePath(cfg.parquet_path) : cfg.parquet_root;
+		if (CanonicalPathsOverlap(context, abs_output, mount_base)) {
 			throw InvalidInputException(
 			    "Refusing to export into mounted read-only Parquet source path \"%s\" (mounted table \"%s\"); choose a "
 			    "separate output directory",
 			    abs_output, kv.first);
 		}
+	}
+}
+
+static void ValidateSafeExportTableFilename(const string &tname) {
+	if (tname.empty() || tname == "." || tname == ".." || tname.find('/') != string::npos ||
+	    tname.find('\\') != string::npos) {
+		throw InvalidInputException("Cannot export table \"%s\": table name contains unsupported path characters",
+		                            tname);
 	}
 }
 
@@ -2606,8 +2624,13 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 	ValidateNoUnsupportedSchemas(*target_cat.catalog, target_cat.scan_context, "EXPORT BRANCH");
 	auto tables = ListMainTables(*target_cat.catalog, target_cat.scan_context);
 
-	string abs_output = ResolveExportOutputPath(output_path);
-	ValidateExportOutputNotOverlappingMountedParquet(abs_output, tables);
+	string abs_output = ResolveExportOutputPath(context, output_path);
+	ValidateExportOutputNotOverlappingMountedParquet(context, abs_output, tables);
+	if (!target_cat.is_active_live) {
+		auto &active_cat = storage.GetAttached().GetCatalog().Cast<DuckCatalog>();
+		auto active_tables = ListMainTables(active_cat, &context);
+		ValidateExportOutputNotOverlappingMountedParquet(context, abs_output, active_tables);
+	}
 
 	vector<string> target_names;
 	for (auto &kv : tables) {
@@ -2639,6 +2662,7 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 
 		// Resolve partition columns (explicit PARTITION BY, or auto-inherit Hive columns for Iceberg upgrade).
 		vector<string> eff_part_cols;
+		unordered_set<string> seen_part_lower;
 		if (!partition_cols.empty()) {
 			for (auto &raw_pc : partition_cols) {
 				string pc = raw_pc;
@@ -2649,14 +2673,21 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 				if (!columns.ColumnExists(Identifier(pc))) {
 					throw InvalidInputException("Partition column \"%s\" does not exist in table \"%s\"", pc, tname);
 				}
-				eff_part_cols.push_back(columns.GetColumn(Identifier(pc)).Name().GetIdentifierName());
+				string resolved_pc = columns.GetColumn(Identifier(pc)).Name().GetIdentifierName();
+				if (!seen_part_lower.insert(StringUtil::Lower(resolved_pc)).second) {
+					throw InvalidInputException("Duplicate partition column \"%s\" in PARTITION BY", resolved_pc);
+				}
+				eff_part_cols.push_back(std::move(resolved_pc));
 			}
 		} else if (to_iceberg && PgOverlayHelpers::IsPgOverlayTable(tbl)) {
 			auto cfg = PgOverlayHelpers::ParseConfig(tbl);
 			if (cfg.engine == UpstreamEngineType::PARQUET && cfg.parquet_hive_partitioning) {
 				for (auto &hc : cfg.parquet_hive_columns) {
 					if (columns.ColumnExists(Identifier(hc))) {
-						eff_part_cols.push_back(columns.GetColumn(Identifier(hc)).Name().GetIdentifierName());
+						string resolved_hc = columns.GetColumn(Identifier(hc)).Name().GetIdentifierName();
+						if (seen_part_lower.insert(StringUtil::Lower(resolved_hc)).second) {
+							eff_part_cols.push_back(std::move(resolved_hc));
+						}
 					}
 				}
 			}
@@ -2717,6 +2748,7 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 						fs.CreateDirectoriesRecursive(parent);
 					}
 				} else {
+					ValidateSafeExportTableFilename(tname);
 					if (abs_output.find("://") == string::npos) {
 						fs.CreateDirectoriesRecursive(abs_output);
 					}
@@ -2733,9 +2765,19 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 				res.exported_rows = CountParquetFileRows(internal_conn, target_file);
 				res.files_written = 1;
 			} else {
+				if (!single_table_mode) {
+					ValidateSafeExportTableFilename(tname);
+				}
 				string target_dir = single_table_mode ? abs_output : IcebergPathUtil::JoinPath(abs_output, tname);
+				unordered_set<string> pre_existing_files;
 				if (target_dir.find("://") == string::npos) {
-					fs.CreateDirectoriesRecursive(target_dir);
+					if (fs.DirectoryExists(target_dir)) {
+						for (auto &ef : ParquetCatalogClient::DiscoverFiles(target_dir, target_dir, &context)) {
+							pre_existing_files.insert(ef.canonical_path);
+						}
+					} else {
+						fs.CreateDirectoriesRecursive(target_dir);
+					}
 				}
 				vector<string> quoted_pcols;
 				quoted_pcols.reserve(eff_part_cols.size());
@@ -2743,8 +2785,9 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 					quoted_pcols.push_back(SqlQuoteExportIdent(pc));
 				}
 				string copy_sql = StringUtil::Format(
-				    "COPY (%s) TO %s (FORMAT PARQUET, PARTITION_BY (%s), OVERWRITE_OR_IGNORE true);", source_select_sql,
-				    SqlEscapeExportStr(target_dir), StringUtil::Join(quoted_pcols, ", "));
+				    "COPY (%s) TO %s (FORMAT PARQUET, PARTITION_BY (%s), FILENAME_PATTERN 'part_{uuid}', "
+				    "OVERWRITE_OR_IGNORE true);",
+				    source_select_sql, SqlEscapeExportStr(target_dir), StringUtil::Join(quoted_pcols, ", "));
 				auto copy_res = internal_conn.Query(copy_sql);
 				if (copy_res->HasError()) {
 					throw IOException("Failed to export partitioned table \"%s\" to Parquet \"%s\": %s", tname,
@@ -2752,26 +2795,42 @@ static vector<BranchExportResult> ExportBranchInternal(ClientContext &context, c
 				}
 				auto written = ParquetCatalogClient::DiscoverFiles(target_dir, target_dir, &context);
 				idx_t total_rows = 0;
+				idx_t new_files = 0;
 				for (auto &wf : written) {
+					if (pre_existing_files.count(wf.canonical_path)) {
+						continue;
+					}
 					total_rows += CountParquetFileRows(internal_conn, wf.path);
+					new_files++;
 				}
 				res.output_path = target_dir;
 				res.exported_rows = total_rows;
-				res.files_written = written.size();
+				res.files_written = new_files;
 			}
 		} else {
+			if (!single_table_mode) {
+				ValidateSafeExportTableFilename(tname);
+			}
 			string target_table_dir = single_table_mode ? abs_output : IcebergPathUtil::JoinPath(abs_output, tname);
+			auto pk_cols = ExtractTablePkColumns(tbl);
+			unordered_set<string> lower_pk_set;
+			for (auto &pk : pk_cols) {
+				lower_pk_set.insert(StringUtil::Lower(pk));
+			}
+
 			IcebergSchema schema;
 			schema.schema_id = 0;
 			int32_t next_field_id = 1;
 			for (auto &col : columns.Physical()) {
-				schema.fields.push_back(
-				    IcebergField::FromDuckType(col.Name().GetIdentifierName(), col.Type(), next_field_id, false));
+				const auto &cname = col.Name().GetIdentifierName();
+				bool is_valid_id_type = !col.Type().IsNested() && col.Type().id() != LogicalTypeId::FLOAT &&
+				                        col.Type().id() != LogicalTypeId::DOUBLE;
+				bool is_id_field = is_valid_id_type && lower_pk_set.count(StringUtil::Lower(cname)) > 0;
+				schema.fields.push_back(IcebergField::FromDuckType(cname, col.Type(), next_field_id, is_id_field));
 			}
-			auto pk_cols = ExtractTablePkColumns(tbl);
 			for (auto &pk : pk_cols) {
 				auto f = schema.FindFieldByName(pk);
-				if (f) {
+				if (f && f->required) {
 					schema.identifier_field_ids.push_back(f->id);
 				}
 			}

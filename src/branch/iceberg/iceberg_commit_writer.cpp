@@ -1045,9 +1045,16 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 		    "BRANCH for existing Iceberg tables",
 		    table_dir);
 	}
+	if (!detail::IsRemoteIcebergUri(table_dir) && fs.DirectoryExists(data_dir)) {
+		auto existing_files = ParquetCatalogClient::DiscoverFiles(data_dir, data_dir, context);
+		if (!existing_files.empty()) {
+			throw InvalidInputException(
+			    "Target Iceberg data directory \"%s\" already contains Parquet files; choose an empty directory",
+			    data_dir);
+		}
+	}
 	if (!detail::IsRemoteIcebergUri(table_dir)) {
 		fs.CreateDirectoriesRecursive(data_dir);
-		fs.CreateDirectoriesRecursive(meta_dir);
 	}
 
 	int64_t now_ms = detail::CurrentEpochMillis();
@@ -1155,10 +1162,6 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 			auto handle = fs.OpenFile(wf.path, FileOpenFlags::FILE_FLAGS_READ);
 			df.file_size_in_bytes = fs.GetFileSize(*handle);
 		}
-		for (auto &f : schema.fields) {
-			df.value_counts[f.id] = 0;
-			df.null_value_counts[f.id] = 0;
-		}
 
 		// Populate partition values from Hive directory segments written under data_dir.
 		if (!partition_spec.fields.empty()) {
@@ -1184,18 +1187,23 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 			}
 		}
 
-		// Harvest per-column value_counts, null_value_counts, lower_bounds, upper_bounds across row groups.
+		// Harvest per-column value_counts, null_value_counts, nan_value_counts, lower_bounds, upper_bounds.
 		auto pmeta_res = conn.Query(
-		    "SELECT path_in_schema, num_values, stats_null_count, stats_min_value, stats_max_value, min_is_exact, "
-		    "max_is_exact FROM parquet_metadata(" +
+		    "SELECT path_in_schema, num_values, stats_null_count, stats_nan_count, stats_min_value, stats_max_value, "
+		    "min_is_exact, max_is_exact FROM parquet_metadata(" +
 		    detail::SqlEscapeString(wf.path) + ");");
 		if (pmeta_res->HasError()) {
 			throw IOException("Failed to read parquet_metadata for \"%s\": %s", wf.path, pmeta_res->GetError());
 		}
 
 		struct AggFieldStats {
+			idx_t rg_seen = 0;
+			bool all_vc_valid = true;
+			bool all_nc_valid = true;
+			bool all_nan_valid = true;
 			int64_t value_count = 0;
 			int64_t null_count = 0;
+			int64_t nan_count = 0;
 			bool bounds_valid = true;
 			bool has_min = false;
 			bool has_max = false;
@@ -1208,10 +1216,11 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 			auto paths = chunk.data[0].Values<string_t>();
 			auto nvals = chunk.data[1].Values<int64_t>();
 			auto nnulls = chunk.data[2].Values<int64_t>();
-			auto mins = chunk.data[3].Values<string_t>();
-			auto maxs = chunk.data[4].Values<string_t>();
-			auto min_ex = chunk.data[5].Values<bool>();
-			auto max_ex = chunk.data[6].Values<bool>();
+			auto nnans = chunk.data[3].Values<int64_t>();
+			auto mins = chunk.data[4].Values<string_t>();
+			auto maxs = chunk.data[5].Values<string_t>();
+			auto min_ex = chunk.data[6].Values<bool>();
+			auto max_ex = chunk.data[7].Values<bool>();
 
 			for (idx_t r = 0; r < chunk.size(); r++) {
 				if (!paths[r].IsValid()) {
@@ -1226,25 +1235,43 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 					continue;
 				}
 				const auto &field = *fit->second;
-				auto &as = agg_stats[field.id];
-				int64_t nv = nvals[r].IsValid() ? nvals[r].GetValue() : 0;
-				int64_t nn = nnulls[r].IsValid() ? nnulls[r].GetValue() : 0;
-				as.value_count += nv;
-				as.null_count += nn;
-
-				if (!as.bounds_valid || field.duck_type.id() == LogicalTypeId::STRUCT ||
-				    field.duck_type.id() == LogicalTypeId::LIST || field.duck_type.id() == LogicalTypeId::MAP) {
-					as.bounds_valid = false;
+				if (field.duck_type.IsNested()) {
 					continue;
 				}
-				if (nv > 0 && nn == nv) {
+				auto &as = agg_stats[field.id];
+				as.rg_seen++;
+				if (nvals[r].IsValid()) {
+					as.value_count += nvals[r].GetValue();
+				} else {
+					as.all_vc_valid = false;
+				}
+				if (nnulls[r].IsValid()) {
+					as.null_count += nnulls[r].GetValue();
+				} else {
+					as.all_nc_valid = false;
+				}
+				bool is_float =
+				    (field.duck_type.id() == LogicalTypeId::FLOAT || field.duck_type.id() == LogicalTypeId::DOUBLE);
+				if (is_float) {
+					if (nnans[r].IsValid()) {
+						as.nan_count += nnans[r].GetValue();
+					} else {
+						as.all_nan_valid = false;
+					}
+				}
+
+				if (!as.bounds_valid) {
+					continue;
+				}
+				if (nvals[r].IsValid() && nnulls[r].IsValid() && nvals[r].GetValue() > 0 &&
+				    nnulls[r].GetValue() == nvals[r].GetValue()) {
 					continue; // All-null row group does not affect non-null min/max bounds.
 				}
 				bool is_var_len =
 				    (field.duck_type.id() == LogicalTypeId::VARCHAR || field.duck_type.id() == LogicalTypeId::BLOB);
 				if (!mins[r].IsValid() || !maxs[r].IsValid() ||
-				    (is_var_len && ((min_ex[r].IsValid() && !min_ex[r].GetValue()) ||
-				                    (max_ex[r].IsValid() && !max_ex[r].GetValue())))) {
+				    (is_var_len && (!min_ex[r].IsValid() || !min_ex[r].GetValue() || !max_ex[r].IsValid() ||
+				                    !max_ex[r].GetValue()))) {
 					as.bounds_valid = false;
 					continue;
 				}
@@ -1281,13 +1308,24 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 		}
 
 		for (auto &f : schema.fields) {
+			if (f.duck_type.IsNested()) {
+				continue;
+			}
 			auto ait = agg_stats.find(f.id);
-			if (ait == agg_stats.end()) {
+			if (ait == agg_stats.end() || ait->second.rg_seen == 0) {
 				continue;
 			}
 			const auto &as = ait->second;
-			df.value_counts[f.id] = as.value_count;
-			df.null_value_counts[f.id] = as.null_count;
+			if (as.all_vc_valid) {
+				df.value_counts[f.id] = as.value_count;
+			}
+			if (as.all_nc_valid) {
+				df.null_value_counts[f.id] = as.null_count;
+			}
+			if ((f.duck_type.id() == LogicalTypeId::FLOAT || f.duck_type.id() == LogicalTypeId::DOUBLE) &&
+			    as.all_nan_valid) {
+				df.nan_value_counts[f.id] = as.nan_count;
+			}
 			if (as.bounds_valid && as.has_min && as.has_max) {
 				string lo_enc = IcebergBoundsCodec::EncodeValue(as.min_val, f.duck_type);
 				string hi_enc = IcebergBoundsCodec::EncodeValue(as.max_val, f.duck_type);
@@ -1310,6 +1348,11 @@ IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFrom
 		me.data_file = std::move(df);
 		entries.push_back(std::move(me));
 		total_rows += static_cast<idx_t>(file_rows);
+	}
+
+	// Create metadata/ only after data export & inspection succeed so failed exports don't block retries.
+	if (!detail::IsRemoteIcebergUri(table_dir)) {
+		fs.CreateDirectoriesRecursive(meta_dir);
 	}
 
 	if (!entries.empty()) {

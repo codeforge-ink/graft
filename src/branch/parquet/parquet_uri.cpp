@@ -4,6 +4,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/config.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -52,6 +53,23 @@ bool IsRemoteParquetPath(const string &path) {
 	       StringUtil::StartsWith(lower, "abfss://") || StringUtil::StartsWith(lower, "az://") ||
 	       StringUtil::StartsWith(lower, "r2://") || StringUtil::StartsWith(lower, "http://") ||
 	       StringUtil::StartsWith(lower, "https://");
+}
+
+string RedactRemoteUrlCredentials(const string &path) {
+	if (!IsRemoteParquetPath(path)) {
+		return path;
+	}
+	auto scheme_pos = path.find("://");
+	if (scheme_pos == string::npos) {
+		return path;
+	}
+	auto auth_start = scheme_pos + 3;
+	auto slash_pos = path.find('/', auth_start);
+	auto at_pos = path.find('@', auth_start);
+	if (at_pos != string::npos && (slash_pos == string::npos || at_pos < slash_pos)) {
+		return path.substr(0, auth_start) + "***@" + path.substr(at_pos + 1);
+	}
+	return path;
 }
 
 string NormalizeParquetSlashes(string path) {
@@ -118,8 +136,10 @@ string ResolveToAbsoluteLocalPath(const string &raw_in) {
 		string seg = (slash == string::npos) ? s.substr(i) : s.substr(i, slash - i);
 		if (!seg.empty() && seg != ".") {
 			if (seg == "..") {
-				if (!parts.empty() && !ParquetCatalogClient::HasGlobWildcards(parts.back())) {
+				if (!parts.empty() && parts.back() != ".." && !ParquetCatalogClient::HasGlobWildcards(parts.back())) {
 					parts.pop_back();
+				} else if (prefix.empty() || (!parts.empty() && ParquetCatalogClient::HasGlobWildcards(parts.back()))) {
+					parts.push_back("..");
 				}
 			} else {
 				parts.push_back(std::move(seg));
@@ -191,24 +211,20 @@ vector<string> SplitTopLevelComma(const string &in) {
 	return out;
 }
 
-} // namespace
-
-bool ParquetCatalogClient::HasGlobWildcards(const string &path) {
-	return FileSystem::HasGlob(path);
-}
-
-string ParquetCatalogClient::ComputeRootDir(const string &resolved_path) {
+void SplitPathPrefixAndSegments(const string &resolved_path, string &prefix, vector<string> &segs) {
+	prefix.clear();
+	segs.clear();
 	if (resolved_path.empty()) {
-		return "";
+		return;
 	}
-	string prefix;
 	idx_t start = 0;
 	auto scheme_pos = resolved_path.find("://");
 	if (scheme_pos != string::npos) {
 		auto after_scheme = scheme_pos + 3;
 		auto next_slash = resolved_path.find('/', after_scheme);
 		if (next_slash == string::npos) {
-			return resolved_path;
+			prefix = resolved_path;
+			return;
 		}
 		prefix = resolved_path.substr(0, next_slash + 1);
 		start = next_slash + 1;
@@ -224,7 +240,6 @@ string ParquetCatalogClient::ComputeRootDir(const string &resolved_path) {
 		start = 1;
 	}
 
-	vector<string> segs;
 	idx_t i = start;
 	while (i <= resolved_path.size()) {
 		auto slash = resolved_path.find('/', i);
@@ -237,6 +252,48 @@ string ParquetCatalogClient::ComputeRootDir(const string &resolved_path) {
 		}
 		i = slash + 1;
 	}
+}
+
+string JoinPrefixAndSegments(const string &prefix, const vector<string> &segs) {
+	string out = prefix;
+	for (idx_t s = 0; s < segs.size(); s++) {
+		if (s > 0) {
+			out.push_back('/');
+		}
+		out += segs[s];
+	}
+	return StripTrailingSlashesLocal(out);
+}
+
+} // namespace
+
+bool ParquetCatalogClient::HasGlobWildcards(const string &path) {
+	return FileSystem::HasGlob(path);
+}
+
+string ParquetCatalogClient::ComputeMountBasePath(const string &resolved_path) {
+	if (resolved_path.empty()) {
+		return "";
+	}
+	string prefix;
+	vector<string> segs;
+	SplitPathPrefixAndSegments(resolved_path, prefix, segs);
+	for (idx_t s = 0; s < segs.size(); s++) {
+		if (HasGlobWildcards(segs[s])) {
+			segs.resize(s);
+			break;
+		}
+	}
+	return JoinPrefixAndSegments(prefix, segs);
+}
+
+string ParquetCatalogClient::ComputeRootDir(const string &resolved_path) {
+	if (resolved_path.empty()) {
+		return "";
+	}
+	string prefix;
+	vector<string> segs;
+	SplitPathPrefixAndSegments(resolved_path, prefix, segs);
 
 	// Truncate at the first segment containing glob wildcards.
 	bool had_glob = false;
@@ -258,14 +315,32 @@ string ParquetCatalogClient::ComputeRootDir(const string &resolved_path) {
 		segs.pop_back();
 	}
 
-	string out = prefix;
-	for (idx_t s = 0; s < segs.size(); s++) {
-		if (s > 0) {
-			out.push_back('/');
-		}
-		out += segs[s];
+	return JoinPrefixAndSegments(prefix, segs);
+}
+
+void ParquetCatalogClient::AllowMountedPathInSandbox(DBConfig &config, const string &parquet_path,
+                                                     const string &parquet_root) {
+	string raw = !parquet_path.empty() ? parquet_path : parquet_root;
+	if (raw.empty()) {
+		return;
 	}
-	return StripTrailingSlashesLocal(out);
+	string local_loc = IcebergPathUtil::UriToLocalPath(raw);
+	if (local_loc.empty() || local_loc.find("://") != string::npos) {
+		return;
+	}
+	if (HasGlobWildcards(local_loc)) {
+		string base = ComputeMountBasePath(local_loc);
+		if (!base.empty() && base.find("://") == string::npos) {
+			config.AddAllowedDirectory(base);
+		}
+		return;
+	}
+	auto local_fs = FileSystem::CreateLocal();
+	if (local_fs->FileExists(local_loc) && !local_fs->DirectoryExists(local_loc)) {
+		config.AddAllowedPath(local_loc);
+	} else {
+		config.AddAllowedDirectory(local_loc);
+	}
 }
 
 bool ParquetUri::IsParquetScheme(const string &conn_str) {
@@ -293,7 +368,8 @@ ParquetUri ParquetUri::Parse(const string &conn_str) {
 	auto qpos = rest.rfind('?');
 	if (qpos != string::npos) {
 		string candidate_query = rest.substr(qpos + 1);
-		if (candidate_query.find('=') != string::npos && candidate_query.find('/') == string::npos &&
+		auto first_eq = candidate_query.find('=');
+		if (first_eq != string::npos && first_eq > 0 && candidate_query.find('/') == string::npos &&
 		    candidate_query.find('\\') == string::npos) {
 			query_part = candidate_query;
 			rest = rest.substr(0, qpos);
@@ -318,17 +394,29 @@ ParquetUri ParquetUri::Parse(const string &conn_str) {
 			}
 			auto eq = pair.find('=');
 			if (eq == string::npos) {
-				continue;
+				throw InvalidInputException("Malformed Parquet URI query parameter \"%s\" (expected key=value)", pair);
 			}
 			string k = StringUtil::Lower(pair.substr(0, eq));
 			string v = ParquetUrlDecode(pair.substr(eq + 1));
 			StringUtil::Trim(k);
 			StringUtil::Trim(v);
-			if ((k == "schema" || k == "namespace") && !v.empty()) {
+			if (k.empty()) {
+				throw InvalidInputException("Malformed Parquet URI query parameter \"%s\" (missing key)", pair);
+			}
+			if (k == "schema" || k == "namespace") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"%s\" cannot be empty", k);
+				}
 				uri.schema = v;
-			} else if (k == "table" && !v.empty()) {
+			} else if (k == "table") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"table\" cannot be empty");
+				}
 				uri.table = v;
-			} else if (k == "key" && !v.empty()) {
+			} else if (k == "key") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"key\" cannot be empty");
+				}
 				uri.key_columns.clear();
 				for (auto col : StringUtil::Split(v, ',')) {
 					StringUtil::Trim(col);
@@ -336,7 +424,13 @@ ParquetUri ParquetUri::Parse(const string &conn_str) {
 						uri.key_columns.push_back(std::move(col));
 					}
 				}
-			} else if (k == "hive_partitioning" && !v.empty()) {
+				if (uri.key_columns.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"key\" cannot be empty");
+				}
+			} else if (k == "hive_partitioning") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"hive_partitioning\" cannot be empty");
+				}
 				auto lv = StringUtil::Lower(v);
 				if (lv == "auto") {
 					uri.hive_mode = ParquetHiveMode::AUTO;
@@ -344,11 +438,20 @@ ParquetUri ParquetUri::Parse(const string &conn_str) {
 					uri.hive_mode =
 					    ParseBoolParam(v, "hive_partitioning") ? ParquetHiveMode::ENABLED : ParquetHiveMode::DISABLED;
 				}
-			} else if (k == "hive_types_autocast" && !v.empty()) {
+			} else if (k == "hive_types_autocast") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"hive_types_autocast\" cannot be empty");
+				}
 				uri.hive_types_autocast = ParseBoolParam(v, "hive_types_autocast");
-			} else if (k == "union_by_name" && !v.empty()) {
+			} else if (k == "union_by_name") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"union_by_name\" cannot be empty");
+				}
 				uri.union_by_name = ParseBoolParam(v, "union_by_name");
-			} else if (k == "hive_types" && !v.empty()) {
+			} else if (k == "hive_types") {
+				if (v.empty()) {
+					throw InvalidInputException("Parquet URI query parameter \"hive_types\" cannot be empty");
+				}
 				for (auto item : SplitTopLevelComma(v)) {
 					StringUtil::Trim(item);
 					if (item.empty()) {
@@ -369,7 +472,7 @@ ParquetUri ParquetUri::Parse(const string &conn_str) {
 					}
 					uri.hive_types[col] = type_str;
 				}
-			} else if (!k.empty()) {
+			} else {
 				throw InvalidInputException("Unsupported Parquet URI query parameter \"%s\"", k);
 			}
 		}
@@ -421,7 +524,7 @@ string ParquetUri::ToRedactedString() const {
 	if (!union_by_name) {
 		q.push_back("union_by_name=false");
 	}
-	string out = "parquet://" + resolved_path;
+	string out = "parquet://" + RedactRemoteUrlCredentials(resolved_path);
 	if (!q.empty()) {
 		out += "?" + StringUtil::Join(q, "&");
 	}

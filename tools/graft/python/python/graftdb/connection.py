@@ -366,6 +366,33 @@ class Connection:
             return self.sql(f"EXPORT PATCH FROM {f_ref} TO {t_ref} TABLE {_quote_ident(table, 'table')};")
         return self.sql(f"EXPORT PATCH FROM {f_ref} TO {t_ref};")
 
+    def _export_branch(
+        self,
+        branch_ref: Union[str, int],
+        fmt: str,
+        output_path: str,
+        *,
+        table: Optional[str] = None,
+        partition_by: Optional[Union[str, Sequence[str]]] = None,
+    ) -> Result:
+        bref = _quote_ident(_format_ref(branch_ref, "branch_ref"), "branch_ref")
+        out = _quote_str(_validate_non_empty_str(output_path, "output_path"), "output_path")
+        sql = f"EXPORT BRANCH {bref} TO {fmt} {out}"
+        if table is not None:
+            sql += f" TABLE {_quote_ident(table, 'table')}"
+        if partition_by is not None:
+            if isinstance(partition_by, str):
+                pcols = [c.strip() for c in partition_by.split(",") if c.strip()]
+            else:
+                pcols = [_validate_non_empty_str(c, "partition_by").strip() for c in partition_by]
+                for c in pcols:
+                    _validate_non_empty_str(c, "partition_by")
+            if pcols:
+                quoted_pcols = ", ".join(_quote_ident(c, "partition_by") for c in pcols)
+                sql += f" PARTITION BY ({quoted_pcols})"
+        sql += ";"
+        return self.sql(sql)
+
     def export_parquet(
         self,
         branch_ref: Union[str, int],
@@ -375,21 +402,7 @@ class Connection:
         partition_by: Optional[Union[str, Sequence[str]]] = None,
     ) -> Result:
         """Export materialized branch state (base + branch delta) to Parquet file(s) or Hive partitions."""
-        bref = _quote_ident(_format_ref(branch_ref, "branch_ref"), "branch_ref")
-        out = _quote_str(_validate_non_empty_str(output_path, "output_path"), "output_path")
-        sql = f"EXPORT BRANCH {bref} TO PARQUET {out}"
-        if table is not None:
-            sql += f" TABLE {_quote_ident(table, 'table')}"
-        if partition_by is not None:
-            if isinstance(partition_by, str):
-                pcols = [c.strip() for c in partition_by.split(",") if c.strip()]
-            else:
-                pcols = [_validate_non_empty_str(c.strip(), "partition_by") for c in partition_by]
-            if pcols:
-                quoted_pcols = ", ".join(_quote_ident(c, "partition_by") for c in pcols)
-                sql += f" PARTITION BY ({quoted_pcols})"
-        sql += ";"
-        return self.sql(sql)
+        return self._export_branch(branch_ref, "PARQUET", output_path, table=table, partition_by=partition_by)
 
     def export_iceberg(
         self,
@@ -400,21 +413,7 @@ class Connection:
         partition_by: Optional[Union[str, Sequence[str]]] = None,
     ) -> Result:
         """Export / one-click upgrade a branch (or single table) to a spec-compliant Apache Iceberg v2 table."""
-        bref = _quote_ident(_format_ref(branch_ref, "branch_ref"), "branch_ref")
-        out = _quote_str(_validate_non_empty_str(output_path, "output_path"), "output_path")
-        sql = f"EXPORT BRANCH {bref} TO ICEBERG {out}"
-        if table is not None:
-            sql += f" TABLE {_quote_ident(table, 'table')}"
-        if partition_by is not None:
-            if isinstance(partition_by, str):
-                pcols = [c.strip() for c in partition_by.split(",") if c.strip()]
-            else:
-                pcols = [_validate_non_empty_str(c.strip(), "partition_by") for c in partition_by]
-            if pcols:
-                quoted_pcols = ", ".join(_quote_ident(c, "partition_by") for c in pcols)
-                sql += f" PARTITION BY ({quoted_pcols})"
-        sql += ";"
-        return self.sql(sql)
+        return self._export_branch(branch_ref, "ICEBERG", output_path, table=table, partition_by=partition_by)
 
     def push(
         self,

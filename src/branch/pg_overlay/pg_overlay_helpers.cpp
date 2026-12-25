@@ -163,6 +163,71 @@ void WriteOverlayValueToVector(Vector &vec, idx_t row_idx, const Value &val) {
 	}
 }
 
+string SerializeTagStringList(const vector<string> &items) {
+	if (items.empty()) {
+		return "";
+	}
+	bool needs_json = (!items[0].empty() && items[0][0] == '[');
+	if (!needs_json) {
+		for (auto &item : items) {
+			if (item.find(',') != string::npos) {
+				needs_json = true;
+				break;
+			}
+		}
+	}
+	if (!needs_json) {
+		return StringUtil::Join(items, ",");
+	}
+	yyjson_mut_doc *doc = yyjson_mut_doc_new(nullptr);
+	yyjson_mut_val *arr = yyjson_mut_arr(doc);
+	yyjson_mut_doc_set_root(doc, arr);
+	for (auto &item : items) {
+		yyjson_mut_arr_add_strncpy(doc, arr, item.data(), item.size());
+	}
+	char *raw = yyjson_mut_write(doc, 0, nullptr);
+	string out = raw ? string(raw) : string();
+	if (raw) {
+		free(raw);
+	}
+	yyjson_mut_doc_free(doc);
+	return out;
+}
+
+vector<string> DeserializeTagStringList(const string &raw) {
+	vector<string> out;
+	if (raw.empty()) {
+		return out;
+	}
+	if (raw[0] == '[') {
+		yyjson_doc *doc = yyjson_read(raw.data(), raw.size(), 0);
+		if (doc) {
+			yyjson_val *root = yyjson_doc_get_root(doc);
+			if (root && yyjson_is_arr(root)) {
+				idx_t idx = 0;
+				idx_t max = 0;
+				yyjson_val *v = nullptr;
+				bool all_str = true;
+				yyjson_arr_foreach(root, idx, max, v) {
+					if (!yyjson_is_str(v)) {
+						all_str = false;
+						break;
+					}
+					out.emplace_back(yyjson_get_str(v), yyjson_get_len(v));
+				}
+				yyjson_doc_free(doc);
+				if (all_str) {
+					return out;
+				}
+				out.clear();
+			} else {
+				yyjson_doc_free(doc);
+			}
+		}
+	}
+	return StringUtil::Split(raw, ',');
+}
+
 } // namespace detail
 
 //===--------------------------------------------------------------------===//
@@ -212,18 +277,11 @@ PgOverlayTableConfig PgOverlayHelpers::ParseConfig(const DuckTableEntry &table) 
 	cfg.pg_table = get_tag(PgOverlayTagKeys::PG_TABLE, PgOverlayTagKeys::LEGACY_PG_TABLE);
 	cfg.is_frozen = (get_tag(PgOverlayTagKeys::IS_FROZEN, PgOverlayTagKeys::LEGACY_IS_FROZEN) == "1");
 
-	auto pk_str = get_tag(PgOverlayTagKeys::PK_COLS, PgOverlayTagKeys::LEGACY_PK_COLS);
-	if (!pk_str.empty()) {
-		cfg.pk_columns = StringUtil::Split(pk_str, ',');
-	}
-	auto pg_cols_str = get_tag(PgOverlayTagKeys::PG_COLS, PgOverlayTagKeys::LEGACY_PG_COLS);
-	if (!pg_cols_str.empty()) {
-		cfg.pg_columns = StringUtil::Split(pg_cols_str, ',');
-	}
-	auto native_types_str = get_tag(PgOverlayTagKeys::NATIVE_TYPES);
-	if (!native_types_str.empty()) {
-		cfg.native_types = StringUtil::Split(native_types_str, ',');
-	}
+	cfg.pk_columns =
+	    detail::DeserializeTagStringList(get_tag(PgOverlayTagKeys::PK_COLS, PgOverlayTagKeys::LEGACY_PK_COLS));
+	cfg.pg_columns =
+	    detail::DeserializeTagStringList(get_tag(PgOverlayTagKeys::PG_COLS, PgOverlayTagKeys::LEGACY_PG_COLS));
+	cfg.native_types = detail::DeserializeTagStringList(get_tag(PgOverlayTagKeys::NATIVE_TYPES));
 	cfg.iceberg_table_loc = get_tag(PgOverlayTagKeys::ICEBERG_TABLE_LOC);
 	cfg.iceberg_metadata_loc = get_tag(PgOverlayTagKeys::ICEBERG_METADATA_LOC);
 	auto snap_str = get_tag(PgOverlayTagKeys::ICEBERG_SNAPSHOT_ID);
@@ -238,10 +296,7 @@ PgOverlayTableConfig PgOverlayHelpers::ParseConfig(const DuckTableEntry &table) 
 	cfg.parquet_path = get_tag(PgOverlayTagKeys::PARQUET_PATH);
 	cfg.parquet_root = get_tag(PgOverlayTagKeys::PARQUET_ROOT);
 	cfg.parquet_hive_partitioning = (get_tag(PgOverlayTagKeys::PARQUET_HIVE_MODE) == "1");
-	auto hive_cols_str = get_tag(PgOverlayTagKeys::PARQUET_HIVE_COLS);
-	if (!hive_cols_str.empty()) {
-		cfg.parquet_hive_columns = StringUtil::Split(hive_cols_str, ',');
-	}
+	cfg.parquet_hive_columns = detail::DeserializeTagStringList(get_tag(PgOverlayTagKeys::PARQUET_HIVE_COLS));
 	auto hive_types_str = get_tag(PgOverlayTagKeys::PARQUET_HIVE_TYPES);
 	if (!hive_types_str.empty()) {
 		cfg.parquet_hive_types = ParquetCatalogClient::DeserializeHiveTypesJson(hive_types_str);
