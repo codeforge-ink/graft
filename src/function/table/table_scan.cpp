@@ -12,6 +12,7 @@
 #include "duckdb/common/typedefs.hpp"
 #include "duckdb/common/types/value_map.hpp"
 #include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/execution/index/art/art.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -923,27 +924,21 @@ vector<unique_ptr<Expression>> ExtractFilterExpressions(const ColumnDefinition &
 	return expressions;
 }
 
-bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
-                  TableFilterSet &filter_set, idx_t max_count, set<row_t> &row_ids) {
-	// FIXME: No support for index scans on compound ARTs.
-	// See note above on multi-filter support.
-	if (art->UnboundExpressionCount() > 1) {
+template <class INDEX_T>
+static bool TryScanIndexGeneric(const IndexReadHandle<INDEX_T> &idx_handle, const ColumnList &column_list,
+                                TableFunctionInitInput &input, TableFilterSet &filter_set, idx_t max_count,
+                                set<row_t> &row_ids) {
+	if (idx_handle->UnboundExpressionCount() != 1) {
 		return false;
 	}
 
-	auto index_expr = art->CopyUnboundExpression(0);
-	auto indexed_columns = art->GetColumnIds();
-
-	// NOTE: We do not push down multi-column filters, e.g., 42 = a + b.
+	auto index_expr = idx_handle->CopyUnboundExpression(0);
+	auto indexed_columns = idx_handle->GetColumnIds();
 	if (indexed_columns.size() != 1) {
 		return false;
 	}
 
-	// Get ART column. GetColumnIds returns physical column IDs, which skip generated columns.
 	auto &col = column_list.GetColumn(PhysicalIndex(indexed_columns[0]));
-
-	// The indexes of the filters match input.column_indexes, which are: i -> column_index.
-	// Try to find a filter on the ART column.
 	ProjectionIndex storage_index;
 	for (idx_t i = 0; i < input.column_indexes.size(); i++) {
 		if (input.column_indexes[i].ToLogical() == col.Logical()) {
@@ -951,14 +946,10 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 			break;
 		}
 	}
-
-	// No filter matches the ART column.
 	if (!storage_index.IsValid()) {
 		return false;
 	}
 
-	// A bound column reference in an unbound index expression is an ordinal into indexed_columns, which is not the
-	// column's position in this scan. Rebind the references to the ART column's position in the scan input.
 	ExpressionIterator::EnumerateExpression(index_expr, [&](Expression &expr) {
 		if (expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
 			return;
@@ -966,7 +957,6 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 		expr.Cast<BoundColumnRefExpression>().BindingMutable().column_index = storage_index;
 	});
 
-	// Try to find a matching filter for the column.
 	auto filter = filter_set.TryGetFilterByColumnIndex(storage_index);
 	if (!filter) {
 		return false;
@@ -974,17 +964,16 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 
 	auto expressions = ExtractFilterExpressions(col, *filter, storage_index.GetIndex());
 	for (const auto &filter_expr : expressions) {
-		auto scan_state = art->TryInitializeScan(*index_expr, *filter_expr);
+		auto scan_state = idx_handle->TryInitializeScan(*index_expr, *filter_expr);
 		if (!scan_state) {
 			return false;
 		}
-
-		if (!art->Scan(*scan_state, max_count, row_ids)) {
+		if (!idx_handle->Scan(*scan_state, max_count, row_ids)) {
 			row_ids.clear();
 			return false;
 		}
 		for (const auto delta : {IndexDeltaType::DELETED_ROWS_IN_USE, IndexDeltaType::ADDED_DATA_DURING_CHECKPOINT}) {
-			auto delta_index = art.FindDelta(delta);
+			auto delta_index = idx_handle.FindDelta(delta);
 			if (!delta_index) {
 				continue;
 			}
@@ -992,8 +981,6 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 			if (!delta_scan_state) {
 				return false;
 			}
-
-			// Check if we can use an index scan, and already retrieve the matching row ids.
 			if (!delta_index->Scan(*delta_scan_state, max_count, row_ids)) {
 				row_ids.clear();
 				return false;
@@ -1001,6 +988,11 @@ bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list
 		}
 	}
 	return true;
+}
+
+bool TryScanIndex(const IndexReadHandle<ART> &art, const ColumnList &column_list, TableFunctionInitInput &input,
+                  TableFilterSet &filter_set, idx_t max_count, set<row_t> &row_ids) {
+	return TryScanIndexGeneric<ART>(art, column_list, input, filter_set, max_count, row_ids);
 }
 
 unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -1027,12 +1019,7 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 
 	auto &filter_set = *input.filters;
 
-	// FIXME: We currently only support scanning one ART with one filter.
-	// If multiple filters exist, i.e., a = 11 AND b = 24, we need to
-	// 1.	1.1. Find + scan one ART for a = 11.
-	//		1.2. Find + scan one ART for b = 24.
-	//		1.3. Return the intersecting row IDs.
-	// 2. (Reorder and) scan a single ART with a compound key of (a, b).
+	// FIXME: We currently only support scanning one index with one filter.
 	if (filter_set.FilterCount() != 1) {
 		return DuckTableScanInitGlobal(context, input, storage, bind_data);
 	}
@@ -1055,8 +1042,9 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 	set<row_t> row_ids;
 
 	info->BindIndexes(context, ART::TYPE_NAME);
+	info->BindIndexes(context, GraftProllyIndex::TYPE_NAME);
 
-	// Exclude rowid-shifting vacuum from the ART probe until the index scan finishes: collected rowids must be
+	// Exclude rowid-shifting vacuum from the index probe until the index scan finishes: collected rowids must be
 	// fetched against the matching row-group tree. Falling back to a table scan releases the lock on return.
 	unique_ptr<StorageLockKey> vacuum_lock;
 	auto &attached = storage.GetAttached();
@@ -1067,11 +1055,20 @@ unique_ptr<GlobalTableFunctionState> TableScanInitGlobal(ClientContext &context,
 	}
 
 	for (auto entry : indexes.IndexEntries()) {
-		if (entry->GetBindState() != IndexBindState::BOUND || entry->GetIndexType() != ART::TYPE_NAME) {
+		if (entry->GetBindState() != IndexBindState::BOUND) {
 			continue;
 		}
-		auto index = entry->GetReadHandle<ART>();
-		index_scan = TryScanIndex(index, column_list, input, filter_set, max_count, row_ids);
+		auto idx_type = entry->GetIndexType();
+		if (idx_type == ART::TYPE_NAME) {
+			auto index = entry->GetReadHandle<ART>();
+			index_scan = TryScanIndex(index, column_list, input, filter_set, max_count, row_ids);
+		} else if (idx_type == GraftProllyIndex::TYPE_NAME) {
+			auto index = entry->GetReadHandle<GraftProllyIndex>();
+			index_scan =
+			    TryScanIndexGeneric<GraftProllyIndex>(index, column_list, input, filter_set, max_count, row_ids);
+		} else {
+			continue;
+		}
 		if (index_scan) {
 			// found an index - break
 			break;

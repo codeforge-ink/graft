@@ -1,4 +1,5 @@
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/logging/log_manager.hpp"
@@ -7,6 +8,7 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/index_map.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -23,6 +25,7 @@
 #include "duckdb/planner/constraints/bound_foreign_key_constraint.hpp"
 #include "duckdb/planner/constraints/bound_not_null_constraint.hpp"
 #include "duckdb/planner/constraints/bound_unique_constraint.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_binder/alter_binder.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -252,13 +255,71 @@ DuckTableEntry::DuckTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, Bou
 	}
 
 	// Move any remaining unused IndexStorageInfos to storage.
-	// These are non-constraint indexes that are still unbound at this point.
+	// Auto-managed GraftProllyIndexes (frozen table PK / keyless CONTENT_MULTISET) are restored directly here;
+	// explicit CREATE INDEX entries stay in remaining_indexes for CheckpointReader::ReadIndex.
 	vector<IndexStorageInfo> remaining_indexes;
+	bool has_prolly_index = false;
+	for (auto entry : storage->GetDataTableInfo()->GetIndexes().IndexEntries()) {
+		if (entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+			has_prolly_index = true;
+			break;
+		}
+	}
 	while (indexes_idx < info.indexes.size()) {
-		remaining_indexes.push_back(std::move(info.indexes[indexes_idx++]));
+		auto &rem = info.indexes[indexes_idx++];
+		auto auto_it = rem.options.find("prolly_auto");
+		bool is_auto_prolly = GraftProllyIndex::IsProllyStorageInfo(rem) && auto_it != rem.options.end() &&
+		                      !auto_it->second.IsNull() &&
+		                      auto_it->second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+		if (is_auto_prolly) {
+			ProllyRootInfo root_info;
+			GraftProllyIndex::ParseRootInfo(rem, root_info);
+			vector<column_t> phys_ids;
+			vector<unique_ptr<Expression>> exprs;
+			if (root_info.mode == ProllyMode::PK && PgOverlayHelpers::IsPgOverlayTable(*this)) {
+				auto cfg = PgOverlayHelpers::ParseConfig(*this);
+				for (const auto &col_name : cfg.pk_columns) {
+					if (!col_name.empty() && columns.ColumnExists(Identifier(col_name))) {
+						auto &col = columns.GetColumn(Identifier(col_name));
+						ColumnBinding binding(TableIndex(0), ProjectionIndex(phys_ids.size()));
+						exprs.push_back(make_uniq<BoundColumnRefExpression>(col.Name(), col.Type(), binding));
+						phys_ids.push_back(col.Physical().index);
+					}
+				}
+			}
+			auto idx_oid = DatabaseManager::Get(catalog.GetDatabase()).NextOid();
+			auto prolly = make_uniq<GraftProllyIndex>(rem.name, IndexConstraintType::NONE, phys_ids,
+			                                          TableIOManager::Get(*storage), exprs, catalog.GetAttached(),
+			                                          root_info.mode, rem);
+			prolly->SetAutoManaged(true);
+			storage->AddIndex(std::move(prolly), idx_oid);
+			has_prolly_index = true;
+			continue;
+		}
+		remaining_indexes.push_back(std::move(rem));
 	}
 	if (!remaining_indexes.empty()) {
 		storage->SetIndexStorageInfo(std::move(remaining_indexes));
+	}
+
+	// For newly created keyless native tables in `main` on a branched persistent DB, auto-attach CONTENT_MULTISET
+	// Prolly.
+	if (!has_prolly_index && info.indexes.empty()) {
+		auto &attached = catalog.GetAttached();
+		bool is_branched_db = attached.HasStorageManager() && !attached.GetStorageManager().InMemory() &&
+		                      attached.GetStorageManager().Cast<SingleFileStorageManager>().IsBranched();
+		bool is_main_schema = StringUtil::CIEquals(schema.name.GetIdentifierName(), "main");
+		bool is_overlay = PgOverlayHelpers::IsPgOverlayTable(*this);
+		if (is_branched_db && is_main_schema && !is_overlay && !internal) {
+			auto idx_oid = DatabaseManager::Get(catalog.GetDatabase()).NextOid();
+			vector<column_t> empty_ids;
+			vector<unique_ptr<Expression>> empty_exprs;
+			auto prolly = make_uniq<GraftProllyIndex>(
+			    Identifier(GraftProllyIndex::AutoIndexName(name.GetIdentifierName())), IndexConstraintType::NONE,
+			    empty_ids, TableIOManager::Get(*storage), empty_exprs, attached, ProllyMode::CONTENT_MULTISET);
+			prolly->SetAutoManaged(true);
+			storage->AddIndex(std::move(prolly), idx_oid);
+		}
 	}
 }
 

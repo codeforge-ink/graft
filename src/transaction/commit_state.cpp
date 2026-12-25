@@ -1,6 +1,7 @@
 #include "duckdb/transaction/commit_state.hpp"
 #include "duckdb/transaction/transaction_data.hpp"
 
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/catalog/catalog_entry/duck_index_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
@@ -391,6 +392,35 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 			                           table_name, table_modification);
 		}
 		info->version_number = commit_id;
+		// Notify any bound GraftProllyIndex of the committed non-PK / keyless row updates.
+		auto &storage = info->table->GetStorage();
+		if (storage.HasIndexes() && info->N > 0) {
+			auto table_info = storage.GetDataTableInfo();
+			vector<shared_ptr<IndexEntry>> prolly_entries;
+			for (auto entry : table_info->GetIndexes().IndexEntries()) {
+				if (entry->GetBindState() == IndexBindState::BOUND &&
+				    entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+					prolly_entries.push_back(std::move(entry));
+				}
+			}
+			if (!prolly_entries.empty()) {
+				vector<row_t> updated_rids;
+				updated_rids.reserve(info->N);
+				auto *tuples = info->GetTuples();
+				idx_t base = info->row_group_start + info->vector_index * STANDARD_VECTOR_SIZE;
+				for (sel_t i = 0; i < info->N; i++) {
+					updated_rids.push_back(NumericCast<row_t>(base + tuples[i]));
+				}
+				for (auto &entry : prolly_entries) {
+					auto handle = entry->GetWriteHandle<GraftProllyIndex>();
+					if (handle->GetMode() == ProllyMode::CONTENT_MULTISET) {
+						handle->CommitMultisetUpdatedRows(*info->table, transaction, updated_rids);
+					} else {
+						handle->MarkRowsUpdated(updated_rids);
+					}
+				}
+			}
+		}
 		break;
 	}
 	case UndoFlags::ATTACHED_DATABASE:
@@ -405,6 +435,39 @@ void CommitState::CommitEntry(UndoFlags type, data_ptr_t data, CommitInfo &info)
 void CommitState::CommitDelete(DeleteInfo &info) {
 	// mark the tuples as committed
 	info.version_info->CommitDelete(info.vector_idx, commit_id, info);
+	// Notify CONTENT_MULTISET GraftProllyIndex before delete cleanup.
+	auto &version_table = info.table->GetStorage();
+	if (version_table.HasIndexes() && info.count > 0) {
+		auto table_info = version_table.GetDataTableInfo();
+		vector<shared_ptr<IndexEntry>> multiset_entries;
+		for (auto entry : table_info->GetIndexes().IndexEntries()) {
+			if (entry->GetBindState() == IndexBindState::BOUND &&
+			    entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+				auto rh = entry->GetReadHandle<GraftProllyIndex>();
+				if (rh->GetMode() == ProllyMode::CONTENT_MULTISET) {
+					multiset_entries.push_back(std::move(entry));
+				}
+			}
+		}
+		if (!multiset_entries.empty()) {
+			vector<row_t> deleted_rids;
+			deleted_rids.reserve(info.count);
+			if (info.is_consecutive) {
+				for (idx_t i = 0; i < info.count; i++) {
+					deleted_rids.push_back(UnsafeNumericCast<row_t>(info.base_row + i));
+				}
+			} else {
+				auto *rows = info.GetRows();
+				for (idx_t i = 0; i < info.count; i++) {
+					deleted_rids.push_back(UnsafeNumericCast<row_t>(info.base_row + rows[i]));
+				}
+			}
+			for (auto &entry : multiset_entries) {
+				auto wh = entry->GetWriteHandle<GraftProllyIndex>();
+				wh->RecordMultisetDeletes(*info.table, transaction, deleted_rids);
+			}
+		}
+	}
 	// delete from indexes
 	index_data_remover.PushDelete(info);
 }

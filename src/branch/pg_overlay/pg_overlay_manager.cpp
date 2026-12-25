@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/branch/upstream/upstream_pool.hpp"
@@ -439,6 +440,9 @@ idx_t PgOverlayManager::FreezeTable(ClientContext &context, const string &table_
 
 	// Flip table to frozen so all subsequent reads & DML execute 100% natively in DuckDB CoW storage.
 	table.tags[PgOverlayTagKeys::IS_FROZEN] = "1";
+	// Build a branch-native Prolly index (PK mode on graft_pk, or CONTENT_MULTISET if keyless) for O(|Δ| log N)
+	// DIFF/MERGE.
+	GraftProllyIndex::EnsureTableHasProllyIndex(table, &context, /*force_rebuild=*/true);
 	return total_rows;
 }
 
@@ -482,6 +486,10 @@ PgMountTableResult PgOverlayManager::SetTableKey(ClientContext &context, const s
 	}
 
 	table.tags[PgOverlayTagKeys::PK_COLS] = detail::SerializeTagStringList(resolved_keys);
+	if (!PgOverlayHelpers::IsLivePgOverlay(table)) {
+		// Frozen table: rebuild Prolly index on the new key columns immediately.
+		GraftProllyIndex::EnsureTableHasProllyIndex(table, &context, /*force_rebuild=*/true);
+	}
 	auto cfg = PgOverlayHelpers::ParseConfig(table);
 	PgMountTableResult r;
 	r.table_name = cfg.local_table_name;

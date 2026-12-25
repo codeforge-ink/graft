@@ -1,0 +1,280 @@
+# name: test/sql/branch/test_branch_prolly_index.test
+# description: Test GraftProllyIndex (PK mode, CONTENT_MULTISET keyless mode, explicit CREATE INDEX USING PROLLY, scans, ON CONFLICT, ALTER TABLE, DIFF, 3-way MERGE, restart persistence, and VACUUM BRANCHES GC)
+# group: [branch]
+
+load {TEST_DIR}/branch_prolly_index.db
+
+# 1. Explicit CREATE INDEX ... USING PROLLY works even before branching is initialized
+statement ok
+CREATE TABLE standalone (k INT, v VARCHAR);
+
+statement ok
+INSERT INTO standalone VALUES (10, 'ten'), (20, 'twenty'), (30, 'thirty'), (40, 'forty');
+
+statement ok
+CREATE UNIQUE INDEX idx_standalone_prolly ON standalone USING PROLLY (k);
+
+# Point & range scans via PROLLY index
+query T
+SELECT v FROM standalone WHERE k = 20;
+----
+twenty
+
+query IT
+SELECT k, v FROM standalone WHERE k BETWEEN 15 AND 35 ORDER BY k;
+----
+20	twenty
+30	thirty
+
+query IT
+SELECT k, v FROM standalone WHERE k > 25 ORDER BY k;
+----
+30	thirty
+40	forty
+
+query IT
+SELECT k, v FROM standalone WHERE k < 25 ORDER BY k;
+----
+10	ten
+20	twenty
+
+# Duplicate key on UNIQUE PROLLY index must fail
+statement error
+INSERT INTO standalone VALUES (20, 'dup');
+----
+<REGEX>:Constraint Error:.*Duplicate key.*
+
+# 2. Initialize branching with PK (single & composite) and keyless tables
+statement ok
+CREATE TABLE accounts (id INT PRIMARY KEY, owner VARCHAR, balance INT);
+
+statement ok
+INSERT INTO accounts VALUES (1, 'alice', 100), (2, 'bob', 200), (3, 'carol', 300), (4, 'dave', 400);
+
+statement ok
+CREATE TABLE comp_kv (tenant VARCHAR, seq INT, payload VARCHAR, PRIMARY KEY (tenant, seq));
+
+statement ok
+INSERT INTO comp_kv VALUES ('t1', 1, 'a'), ('t1', 2, 'b'), ('t2', 1, 'c');
+
+statement ok
+CREATE TABLE events (kind VARCHAR, val INT);
+
+statement ok
+INSERT INTO events VALUES ('click', 1), ('click', 1), ('view', 2);
+
+statement ok
+COMMIT BRANCH 'initial prolly seed';
+
+# 3. Verify ON CONFLICT with Prolly-backed PRIMARY KEY
+statement ok
+INSERT INTO accounts VALUES (1, 'alice_new', 999) ON CONFLICT (id) DO NOTHING;
+
+query TI
+SELECT owner, balance FROM accounts WHERE id = 1;
+----
+alice	100
+
+statement ok
+INSERT INTO accounts VALUES (1, 'alice_v2', 150) ON CONFLICT (id) DO UPDATE SET owner = EXCLUDED.owner, balance = EXCLUDED.balance;
+
+query TI
+SELECT owner, balance FROM accounts WHERE id = 1;
+----
+alice_v2	150
+
+statement ok
+COMMIT BRANCH 'update alice via upsert';
+
+# 4. Branch, mutate PK (non-PK UPDATE, PK UPDATE, DELETE, INSERT) + keyless multiset + composite PK
+statement ok
+CREATE BRANCH feat_prolly;
+
+statement ok
+USE BRANCH feat_prolly;
+
+statement ok
+UPDATE accounts SET balance = 250 WHERE id = 2;
+
+statement ok
+UPDATE accounts SET id = 40 WHERE id = 4;
+
+statement ok
+DELETE FROM accounts WHERE id = 3;
+
+statement ok
+INSERT INTO accounts VALUES (5, 'eve', 500);
+
+statement ok
+UPDATE comp_kv SET payload = 'b_mod' WHERE tenant = 't1' AND seq = 2;
+
+statement ok
+INSERT INTO comp_kv VALUES ('t2', 2, 'd');
+
+# Keyless multiset: add duplicate ('click', 1), delete ('view', 2), update ('click', 1)
+statement ok
+INSERT INTO events VALUES ('click', 1), ('signup', 9);
+
+statement ok
+DELETE FROM events WHERE kind = 'view';
+
+# Uncommitted DIFF('main', 'HEAD') works with zero disk writes via HybridProllyNodeStore
+query TT
+SELECT diff_type, pk_key FROM DIFF('main', 'HEAD', 'accounts') ORDER BY pk_key;
+----
+MODIFIED	["2"]
+DELETED	["3"]
+DELETED	["4"]
+ADDED	["40"]
+ADDED	["5"]
+
+query TT
+SELECT diff_type, pk_key FROM DIFF('main', 'HEAD', 'comp_kv') ORDER BY pk_key;
+----
+MODIFIED	["t1","2"]
+ADDED	["t2","2"]
+
+query TI
+SELECT diff_type, count(*) FROM DIFF('main', 'HEAD', 'events') GROUP BY diff_type ORDER BY diff_type;
+----
+ADDED	2
+DELETED	1
+
+statement ok
+COMMIT BRANCH 'feat_prolly changes';
+
+# Committed DIFF matches uncommitted DIFF
+query TT
+SELECT diff_type, pk_key FROM DIFF('main', 'feat_prolly', 'accounts') ORDER BY pk_key;
+----
+MODIFIED	["2"]
+DELETED	["3"]
+DELETED	["4"]
+ADDED	["40"]
+ADDED	["5"]
+
+# 5. Time-travel AT (BRANCH => 'main') sees original rows cleanly
+query ITI
+SELECT id, owner, balance FROM accounts AT (BRANCH => 'main') ORDER BY id;
+----
+1	alice_v2	150
+2	bob	200
+3	carol	300
+4	dave	400
+
+# 6. ALTER TABLE on keyless CONTENT_MULTISET table (ADD COLUMN NULL/non-NULL, DROP COLUMN, ALTER TYPE) must not be blocked!
+statement ok
+ALTER TABLE events ADD COLUMN note VARCHAR;
+
+statement ok
+ALTER TABLE events ADD COLUMN priority INT DEFAULT 1;
+
+statement ok
+ALTER TABLE events ALTER COLUMN val TYPE BIGINT;
+
+statement ok
+ALTER TABLE events DROP COLUMN note;
+
+query TII
+SELECT kind, val, priority FROM events ORDER BY kind, val;
+----
+click	1	1
+click	1	1
+click	1	1
+signup	9	1
+
+statement ok
+COMMIT BRANCH 'alter keyless events';
+
+# 7. 3-way MERGE BRANCH with conflicts (abort / ours / theirs) on Prolly-indexed PK tables
+statement ok
+USE BRANCH main;
+
+statement ok
+DROP TABLE events;
+
+statement ok
+DROP TABLE standalone;
+
+statement ok
+COMMIT BRANCH 'keep PK tables for merge test';
+
+statement ok
+CREATE BRANCH m_ours;
+
+statement ok
+CREATE BRANCH m_theirs;
+
+statement ok
+USE BRANCH m_ours;
+
+statement ok
+UPDATE accounts SET balance = 222 WHERE id = 2;
+
+statement ok
+INSERT INTO accounts VALUES (6, 'frank', 600);
+
+statement ok
+COMMIT BRANCH 'm_ours edits';
+
+statement ok
+USE BRANCH m_theirs;
+
+statement ok
+UPDATE accounts SET balance = 299 WHERE id = 2;
+
+statement ok
+UPDATE accounts SET balance = 333 WHERE id = 3;
+
+statement ok
+COMMIT BRANCH 'm_theirs edits';
+
+statement ok
+USE BRANCH m_ours;
+
+# Conflict on id=2 with abort strategy
+query TII
+SELECT status, applied_changes, conflict_count FROM merge_branch('m_theirs');
+----
+CONFLICT	0	1
+
+# Resolve conflict with strategy = 'theirs'
+statement ok
+MERGE BRANCH m_theirs WITH STRATEGY theirs;
+
+query ITI
+SELECT id, owner, balance FROM accounts ORDER BY id;
+----
+1	alice_v2	150
+2	bob	299
+3	carol	333
+4	dave	400
+6	frank	600
+
+# 8. Drop dead branches, VACUUM BRANCHES (memoized Prolly GC), and restart to verify persistence
+statement ok
+DROP BRANCH feat_prolly;
+
+statement ok
+DROP BRANCH m_theirs;
+
+statement ok
+VACUUM BRANCHES;
+
+restart
+
+query ITI
+SELECT id, owner, balance FROM accounts ORDER BY id;
+----
+1	alice_v2	150
+2	bob	299
+3	carol	333
+4	dave	400
+6	frank	600
+
+query TT
+SELECT diff_type, pk_key FROM DIFF('main', 'm_ours', 'accounts') ORDER BY pk_key;
+----
+MODIFIED	["2"]
+MODIFIED	["3"]
+ADDED	["6"]

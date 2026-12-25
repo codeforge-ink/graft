@@ -166,6 +166,9 @@ ErrorData LocalTableStorage::AppendToIndexes(DuckTransaction &transaction, RowGr
 	// the table's physical column mapped_column_ids[i].
 	D_ASSERT(!index_list.Empty());
 	auto indexed_columns = index_list.GetIndexedColumns();
+	if (indexed_columns.empty()) {
+		return ErrorData();
+	}
 	vector<StorageIndex> mapped_column_ids;
 	for (auto &col : indexed_columns) {
 		mapped_column_ids.emplace_back(col);

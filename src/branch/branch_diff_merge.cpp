@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_manager.hpp"
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
@@ -339,7 +340,7 @@ static unordered_map<string, string> ScanNativeTableAsJsonMap(DuckCatalog &catal
 		col_ids.emplace_back(c);
 		col_names.push_back(columns.GetColumn(PhysicalIndex(c)).Name().GetIdentifierName());
 	}
-	auto pk_cols = ExtractNativePkColumns(table);
+	auto pk_cols = ExtractTablePkColumns(table);
 
 	DataChunk chunk;
 	chunk.Initialize(Allocator::DefaultAllocator(), table.GetTypes());
@@ -378,6 +379,261 @@ static unordered_map<string, string> ScanNativeTableAsJsonMap(DuckCatalog &catal
 		conn.context->transaction.Rollback(nullptr);
 	}
 	return rows;
+}
+
+static NativeTableSnapshot PopulateNativeSnapshotMeta(DuckTableEntry &table, const string &op_name) {
+	NativeTableSnapshot snap;
+	const auto &tname = table.name.GetIdentifierName();
+	snap.pk_cols = ExtractTablePkColumns(table);
+	if (snap.pk_cols.empty()) {
+		throw NotImplementedException("%s requires a PRIMARY KEY on table \"%s\"", op_name, tname);
+	}
+	auto &columns = table.GetColumns();
+	idx_t ncols = columns.PhysicalColumnCount();
+	snap.col_names.reserve(ncols);
+	for (idx_t c = 0; c < ncols; c++) {
+		auto &col = columns.GetColumn(PhysicalIndex(c));
+		const auto &cname = col.Name().GetIdentifierName();
+		if (!SupportsNativeMergeType(col.Type())) {
+			throw NotImplementedException("%s does not support column \"%s\" of type %s in table \"%s\"", op_name,
+			                              cname, col.Type().ToString(), tname);
+		}
+		snap.col_types.emplace(cname, col.Type());
+		snap.col_names.push_back(cname);
+	}
+	return snap;
+}
+
+static bool ArePkTypesCompatible(const DuckTableEntry &a, const DuckTableEntry &b, const vector<string> &pk_cols) {
+	auto &cols_a = a.GetColumns();
+	auto &cols_b = b.GetColumns();
+	for (const auto &pk : pk_cols) {
+		if (!cols_a.ColumnExists(Identifier(pk)) || !cols_b.ColumnExists(Identifier(pk))) {
+			return false;
+		}
+		if (cols_a.GetColumn(Identifier(pk)).Type() != cols_b.GetColumn(Identifier(pk)).Type()) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static unordered_map<row_t, NativeTableRow> FetchNativeRowsById(DuckCatalog &catalog,
+                                                                optional_ptr<ClientContext> context,
+                                                                DuckTableEntry &table, const vector<string> &pk_cols,
+                                                                const vector<row_t> &row_ids) {
+	unordered_map<row_t, NativeTableRow> out;
+	auto &columns = table.GetColumns();
+	idx_t ncols = columns.PhysicalColumnCount();
+	if (ncols == 0 || row_ids.empty()) {
+		return out;
+	}
+
+	vector<row_t> sorted_rids = row_ids;
+	std::sort(sorted_rids.begin(), sorted_rids.end());
+	sorted_rids.erase(std::unique(sorted_rids.begin(), sorted_rids.end()), sorted_rids.end());
+
+	vector<StorageIndex> col_ids;
+	vector<LogicalType> fetch_types;
+	vector<string> col_names;
+	col_ids.reserve(ncols + 1);
+	fetch_types.reserve(ncols + 1);
+	col_names.reserve(ncols);
+	for (idx_t c = 0; c < ncols; c++) {
+		auto &col = columns.GetColumn(PhysicalIndex(c));
+		col_ids.emplace_back(c);
+		fetch_types.push_back(col.Type());
+		col_names.push_back(col.Name().GetIdentifierName());
+	}
+	col_ids.emplace_back(COLUMN_IDENTIFIER_ROW_ID);
+	fetch_types.push_back(LogicalType::ROW_TYPE);
+
+	auto &dt = table.GetStorage();
+	DataChunk chunk;
+	chunk.Initialize(Allocator::DefaultAllocator(), fetch_types);
+
+	auto fetch_with_tx = [&](DuckTransaction &tx) {
+		idx_t pos = 0;
+		while (pos < sorted_rids.size()) {
+			idx_t batch = MinValue<idx_t>(STANDARD_VECTOR_SIZE, sorted_rids.size() - pos);
+			Vector rid_vec(LogicalType::ROW_TYPE);
+			auto rid_data = FlatVector::GetDataMutable<row_t>(rid_vec);
+			for (idx_t i = 0; i < batch; i++) {
+				rid_data[i] = sorted_rids[pos + i];
+			}
+			chunk.Reset();
+			ColumnFetchState fetch_state;
+			dt.Fetch(tx, chunk, col_ids, rid_vec, batch, fetch_state);
+			for (idx_t r = 0; r < chunk.size(); r++) {
+				row_t rid = chunk.GetValue(ncols, r).GetValue<row_t>();
+				NativeTableRow row;
+				for (idx_t c = 0; c < ncols; c++) {
+					row.col_values.emplace(col_names[c], chunk.GetValue(c, r));
+				}
+				row.row_json = PgOverlayHelpers::SerializeRowJson(col_names, row.col_values);
+				row.pk_key = pk_cols.empty() ? PgOverlayHelpers::ComputeRowHash(col_names, row.col_values)
+				                             : PgOverlayHelpers::ComputePkKey(pk_cols, row.col_values);
+				out.emplace(rid, std::move(row));
+			}
+			pos += batch;
+		}
+	};
+
+	if (context) {
+		auto &tx = DuckTransaction::Get(*context, catalog.GetAttached());
+		fetch_with_tx(tx);
+	} else {
+		Connection conn(Connection::CreateInternal(catalog.GetDatabase()));
+		conn.context->transaction.BeginTransaction();
+		conn.context->transaction.SetReadOnly();
+		auto &tx = DuckTransaction::Get(*conn.context, catalog.GetAttached());
+		fetch_with_tx(tx);
+		conn.context->transaction.Rollback(nullptr);
+	}
+	return out;
+}
+
+static bool TryProllyDiffNativeTables(const string &tname, ResolvedRefCatalog &from_cat, DuckTableEntry &from_tbl,
+                                      ResolvedRefCatalog &to_cat, DuckTableEntry &to_tbl,
+                                      vector<BranchDiffRow> &diffs) {
+	if ((from_cat.is_active_live && from_cat.scan_context && !from_cat.scan_context->transaction.IsAutoCommit()) ||
+	    (to_cat.is_active_live && to_cat.scan_context && !to_cat.scan_context->transaction.IsAutoCommit())) {
+		return false;
+	}
+	// Require matching table schema so identical row_hash guarantees identical JSON representation.
+	if (ProllyKeyCodec::ComputeSchemaFingerprint(from_tbl.GetColumns()) !=
+	    ProllyKeyCodec::ComputeSchemaFingerprint(to_tbl.GetColumns())) {
+		return false;
+	}
+
+	auto from_pk_cols = ExtractTablePkColumns(from_tbl);
+	auto to_pk_cols = ExtractTablePkColumns(to_tbl);
+	if (from_pk_cols != to_pk_cols || !ArePkTypesCompatible(from_tbl, to_tbl, from_pk_cols)) {
+		return false;
+	}
+
+	auto from_entry = GraftProllyIndex::FindBranchProllyEntry(from_tbl.GetStorage());
+	auto to_entry = GraftProllyIndex::FindBranchProllyEntry(to_tbl.GetStorage());
+	if (!from_entry || !to_entry) {
+		return false;
+	}
+
+	// Same live table/index entry (e.g., DIFF('main', 'main')): O(1) empty diff.
+	if (from_entry.get() == to_entry.get()) {
+		return true;
+	}
+
+	if (from_cat.is_active_live) {
+		auto wh = from_entry->GetWriteHandle<GraftProllyIndex>();
+		wh->SyncPendingRows(from_tbl, from_cat.scan_context);
+	}
+	if (to_cat.is_active_live) {
+		auto wh = to_entry->GetWriteHandle<GraftProllyIndex>();
+		wh->SyncPendingRows(to_tbl, to_cat.scan_context);
+	}
+
+	vector<ProllyDiffItem> prolly_diffs;
+	ProllyMode mode = ProllyMode::PK;
+	{
+		auto from_rh = from_entry->GetReadHandle<GraftProllyIndex>();
+		auto to_rh = to_entry->GetReadHandle<GraftProllyIndex>();
+		if (from_rh->GetMode() != to_rh->GetMode()) {
+			return false;
+		}
+		mode = from_rh->GetMode();
+		if (mode == ProllyMode::PK) {
+			if (from_pk_cols.empty() || from_rh->GetColumnIds() != to_rh->GetColumnIds() ||
+			    from_rh->GetColumnIds().size() != from_pk_cols.size()) {
+				return false;
+			}
+		} else {
+			if (!from_pk_cols.empty()) {
+				return false;
+			}
+		}
+		auto from_eff = from_rh->GetEffectiveSnapshot();
+		auto to_eff = to_rh->GetEffectiveSnapshot();
+		prolly_diffs = ProllyTree::Diff(*from_eff.store, from_eff.root, *to_eff.store, to_eff.root);
+	}
+	if (prolly_diffs.empty()) {
+		return true;
+	}
+
+	vector<row_t> from_rids;
+	vector<row_t> to_rids;
+	for (const auto &item : prolly_diffs) {
+		if (item.kind == ProllyDiffKind::DELETED || item.kind == ProllyDiffKind::MODIFIED) {
+			from_rids.push_back(item.from_row_id);
+		}
+		if (item.kind == ProllyDiffKind::ADDED || item.kind == ProllyDiffKind::MODIFIED) {
+			to_rids.push_back(item.to_row_id);
+		}
+	}
+
+	auto from_rows = FetchNativeRowsById(*from_cat.catalog, from_cat.scan_context, from_tbl, from_pk_cols, from_rids);
+	auto to_rows = FetchNativeRowsById(*to_cat.catalog, to_cat.scan_context, to_tbl, to_pk_cols, to_rids);
+
+	vector<BranchDiffRow> table_diffs;
+	table_diffs.reserve(prolly_diffs.size());
+	for (const auto &item : prolly_diffs) {
+		idx_t emit_count = (mode == ProllyMode::CONTENT_MULTISET) ? MaxValue<idx_t>(1, item.count) : 1;
+		if (item.kind == ProllyDiffKind::ADDED) {
+			auto it = to_rows.find(item.to_row_id);
+			if (it == to_rows.end()) {
+				continue;
+			}
+			for (idx_t i = 0; i < emit_count; i++) {
+				BranchDiffRow r;
+				r.table_name = tname;
+				r.diff_type = "ADDED";
+				r.pk_key = it->second.pk_key;
+				r.from_is_null = true;
+				r.to_row = it->second.row_json;
+				table_diffs.push_back(std::move(r));
+			}
+		} else if (item.kind == ProllyDiffKind::DELETED) {
+			auto it = from_rows.find(item.from_row_id);
+			if (it == from_rows.end()) {
+				continue;
+			}
+			for (idx_t i = 0; i < emit_count; i++) {
+				BranchDiffRow r;
+				r.table_name = tname;
+				r.diff_type = "DELETED";
+				r.pk_key = it->second.pk_key;
+				r.from_row = it->second.row_json;
+				r.to_is_null = true;
+				table_diffs.push_back(std::move(r));
+			}
+		} else {
+			auto fit = from_rows.find(item.from_row_id);
+			auto tit = to_rows.find(item.to_row_id);
+			if (fit == from_rows.end() || tit == to_rows.end()) {
+				continue;
+			}
+			if (fit->second.row_json == tit->second.row_json) {
+				continue;
+			}
+			BranchDiffRow r;
+			r.table_name = tname;
+			r.diff_type = "MODIFIED";
+			r.pk_key = tit->second.pk_key;
+			r.from_row = fit->second.row_json;
+			r.to_row = tit->second.row_json;
+			table_diffs.push_back(std::move(r));
+		}
+	}
+
+	std::sort(table_diffs.begin(), table_diffs.end(), [](const BranchDiffRow &a, const BranchDiffRow &b) {
+		if (a.pk_key != b.pk_key) {
+			return a.pk_key < b.pk_key;
+		}
+		return a.diff_type < b.diff_type;
+	});
+	for (auto &r : table_diffs) {
+		diffs.push_back(std::move(r));
+	}
+	return true;
 }
 
 // Effective per-PK delta state relative to PG base (treats local INSERT + DELETE as no-op).
@@ -611,7 +867,11 @@ vector<BranchDiffRow> BranchDiffMergeManager::DiffBranches(ClientContext &contex
 				diffs.push_back(std::move(row));
 			}
 		} else {
-			// Native or frozen DuckDB table: compare materialized row maps locally.
+			// Native or frozen DuckDB table: prefer O(|Delta| log N) Prolly Tree diff when available.
+			if (from_tbl && to_tbl && TryProllyDiffNativeTables(tname, from_cat, *from_tbl, to_cat, *to_tbl, diffs)) {
+				continue;
+			}
+			// Fallback: compare materialized row maps locally (e.g., table added/dropped, schema changed, explicit TX).
 			auto from_rows = from_tbl ? ScanNativeTableAsJsonMap(*from_cat.catalog, from_cat.scan_context, *from_tbl)
 			                          : unordered_map<string, string>();
 			auto to_rows = to_tbl ? ScanNativeTableAsJsonMap(*to_cat.catalog, to_cat.scan_context, *to_tbl)
@@ -884,14 +1144,14 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 		}
 
 		// Native or frozen DuckDB table 3-way PK merge.
-		auto ours_snap = ScanNativeTableAsRowMap(*ours_cat, nullptr, ours_tbl, "MERGE BRANCH");
-		auto theirs_snap = ScanNativeTableAsRowMap(*theirs_cat, nullptr, theirs_tbl, "MERGE BRANCH");
+		auto ours_snap = PopulateNativeSnapshotMeta(ours_tbl, "MERGE BRANCH");
+		auto theirs_snap = PopulateNativeSnapshotMeta(theirs_tbl, "MERGE BRANCH");
 		if (ours_snap.pk_cols != theirs_snap.pk_cols) {
 			throw NotImplementedException("MERGE BRANCH does not support PRIMARY KEY changes on table \"%s\"", tname);
 		}
 		NativeTableSnapshot base_snap;
 		if (base_tbl) {
-			base_snap = ScanNativeTableAsRowMap(*base_cat, nullptr, *base_tbl, "MERGE BRANCH");
+			base_snap = PopulateNativeSnapshotMeta(*base_tbl, "MERGE BRANCH");
 			if (base_snap.pk_cols != ours_snap.pk_cols) {
 				throw NotImplementedException("MERGE BRANCH does not support PRIMARY KEY changes on table \"%s\"",
 				                              tname);
@@ -937,6 +1197,121 @@ BranchMergeResult BranchDiffMergeManager::MergeBranch(ClientContext &context, co
 				    "ALTER TABLE \"main\".%s ADD COLUMN %s %s%s;", SQLQuotedIdentifier::ToString(tname),
 				    SQLQuotedIdentifier::ToString(cname), tcol.Type().ToString(), FormatLocalDuckDefaultSql(tcol));
 				planned_ddl.push_back(std::move(ddl));
+			}
+		}
+
+		bool has_non_null_added_default = false;
+		for (const auto &kv : added_in_ours_defaults) {
+			if (!kv.second.IsNull()) {
+				has_non_null_added_default = true;
+				break;
+			}
+		}
+		for (const auto &kv : added_in_theirs_defaults) {
+			if (!kv.second.IsNull()) {
+				has_non_null_added_default = true;
+				break;
+			}
+		}
+
+		// Try O(|Delta_theirs| log N) Prolly Tree 3-way merge when all branches have compatible PK Prolly indexes.
+		bool used_prolly_merge = false;
+		if (!has_non_null_added_default && ArePkTypesCompatible(ours_tbl, theirs_tbl, ours_snap.pk_cols) &&
+		    (!base_tbl || ArePkTypesCompatible(*base_tbl, ours_tbl, ours_snap.pk_cols))) {
+			auto ours_entry = GraftProllyIndex::FindBranchProllyEntry(ours_tbl.GetStorage());
+			auto theirs_entry = GraftProllyIndex::FindBranchProllyEntry(theirs_tbl.GetStorage());
+			shared_ptr<IndexEntry> base_entry =
+			    base_tbl ? GraftProllyIndex::FindBranchProllyEntry(base_tbl->GetStorage()) : nullptr;
+
+			if (ours_entry && theirs_entry && (!base_tbl || base_entry)) {
+				GraftProllyIndex::EffectiveSnapshot ours_eff;
+				GraftProllyIndex::EffectiveSnapshot theirs_eff;
+				GraftProllyIndex::EffectiveSnapshot base_eff;
+				bool modes_ok = true;
+				{
+					auto rh = ours_entry->GetReadHandle<GraftProllyIndex>();
+					if (rh->GetMode() != ProllyMode::PK || rh->GetColumnIds().size() != ours_snap.pk_cols.size()) {
+						modes_ok = false;
+					} else {
+						ours_eff = rh->GetEffectiveSnapshot();
+					}
+				}
+				if (modes_ok) {
+					auto rh = theirs_entry->GetReadHandle<GraftProllyIndex>();
+					if (rh->GetMode() != ProllyMode::PK || rh->GetColumnIds().size() != theirs_snap.pk_cols.size()) {
+						modes_ok = false;
+					} else {
+						theirs_eff = rh->GetEffectiveSnapshot();
+					}
+				}
+				if (modes_ok && base_entry) {
+					auto rh = base_entry->GetReadHandle<GraftProllyIndex>();
+					if (rh->GetMode() != ProllyMode::PK || rh->GetColumnIds().size() != base_snap.pk_cols.size()) {
+						modes_ok = false;
+					} else {
+						base_eff = rh->GetEffectiveSnapshot();
+					}
+				}
+
+				if (modes_ok) {
+					InMemoryProllyNodeStore empty_store;
+					ProllyRootInfo empty_root;
+					empty_root.mode = ProllyMode::PK;
+					const IProllyNodeStore &b_store = base_entry ? *base_eff.store : empty_store;
+					const ProllyRootInfo &b_root = base_entry ? base_eff.root : empty_root;
+
+					auto diff_theirs = ProllyTree::Diff(b_store, b_root, *theirs_eff.store, theirs_eff.root);
+					if (!diff_theirs.empty()) {
+						vector<row_t> base_rids;
+						vector<row_t> theirs_rids;
+						vector<row_t> ours_rids;
+						for (const auto &item : diff_theirs) {
+							if (item.kind == ProllyDiffKind::DELETED || item.kind == ProllyDiffKind::MODIFIED) {
+								base_rids.push_back(item.from_row_id);
+							}
+							if (item.kind == ProllyDiffKind::ADDED || item.kind == ProllyDiffKind::MODIFIED) {
+								theirs_rids.push_back(item.to_row_id);
+							}
+							ProllyLeafEntry ours_leaf;
+							if (ProllyTree::Lookup(*ours_eff.store, ours_eff.root, item.key, ours_leaf)) {
+								ours_rids.push_back(ours_leaf.row_id);
+							}
+						}
+						if (base_tbl && !base_rids.empty()) {
+							auto fetched =
+							    FetchNativeRowsById(*base_cat, nullptr, *base_tbl, base_snap.pk_cols, base_rids);
+							for (auto &kv : fetched) {
+								string pk = kv.second.pk_key;
+								base_snap.rows[pk] = std::move(kv.second);
+							}
+						}
+						if (!theirs_rids.empty()) {
+							auto fetched =
+							    FetchNativeRowsById(*theirs_cat, nullptr, theirs_tbl, theirs_snap.pk_cols, theirs_rids);
+							for (auto &kv : fetched) {
+								string pk = kv.second.pk_key;
+								theirs_snap.rows[pk] = std::move(kv.second);
+							}
+						}
+						if (!ours_rids.empty()) {
+							auto fetched =
+							    FetchNativeRowsById(*ours_cat, nullptr, ours_tbl, ours_snap.pk_cols, ours_rids);
+							for (auto &kv : fetched) {
+								string pk = kv.second.pk_key;
+								ours_snap.rows[pk] = std::move(kv.second);
+							}
+						}
+					}
+					used_prolly_merge = true;
+				}
+			}
+		}
+
+		if (!used_prolly_merge) {
+			ours_snap = ScanNativeTableAsRowMap(*ours_cat, nullptr, ours_tbl, "MERGE BRANCH");
+			theirs_snap = ScanNativeTableAsRowMap(*theirs_cat, nullptr, theirs_tbl, "MERGE BRANCH");
+			if (base_tbl) {
+				base_snap = ScanNativeTableAsRowMap(*base_cat, nullptr, *base_tbl, "MERGE BRANCH");
 			}
 		}
 
@@ -1378,9 +1753,8 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 			string qualified_tbl = !cfg.pg_schema.empty() ? dialect.QualifyTable(cfg.pg_schema, cfg.pg_table)
 			                                              : dialect.QuoteIdent(cfg.pg_table);
 
-			auto from_snap =
-			    ScanNativeTableAsRowMap(*from_cat.catalog, from_cat.scan_context, from_tbl, "EXPORT PATCH");
-			auto to_snap = ScanNativeTableAsRowMap(*to_cat.catalog, to_cat.scan_context, to_tbl, "EXPORT PATCH");
+			auto from_snap = PopulateNativeSnapshotMeta(from_tbl, "EXPORT PATCH");
+			auto to_snap = PopulateNativeSnapshotMeta(to_tbl, "EXPORT PATCH");
 			if (from_snap.pk_cols != to_snap.pk_cols) {
 				throw NotImplementedException("EXPORT PATCH does not support PRIMARY KEY changes on table \"%s\"",
 				                              tname);
@@ -1391,16 +1765,115 @@ vector<BranchPatchStatement> BranchDiffMergeManager::ExportPatch(ClientContext &
 
 			unordered_set<string> from_col_set(from_snap.col_names.begin(), from_snap.col_names.end());
 			unordered_map<string, Value> added_defaults;
+			bool has_non_null_added_default = false;
 			for (auto &tcol : to_tbl.GetColumns().Physical()) {
 				const auto &cname = tcol.Name().GetIdentifierName();
 				if (!from_col_set.count(cname)) {
-					added_defaults.emplace(cname, EvaluateAddedColumnDefault(tcol, "EXPORT PATCH"));
+					auto def_val = EvaluateAddedColumnDefault(tcol, "EXPORT PATCH");
+					if (!def_val.IsNull()) {
+						has_non_null_added_default = true;
+					}
+					added_defaults.emplace(cname, std::move(def_val));
 					BranchPatchStatement stmt;
 					stmt.table_name = tname;
 					stmt.stmt_type = "DDL";
 					stmt.sql = dialect.BuildAddColumnDdl(cfg.pg_schema, cfg.pg_table, tcol, true) + ";";
 					table_ddls.push_back(std::move(stmt));
 				}
+			}
+
+			bool in_explicit_tx =
+			    (from_cat.is_active_live && from_cat.scan_context &&
+			     !from_cat.scan_context->transaction.IsAutoCommit()) ||
+			    (to_cat.is_active_live && to_cat.scan_context && !to_cat.scan_context->transaction.IsAutoCommit());
+			bool used_prolly_export = false;
+			if (!in_explicit_tx && !has_non_null_added_default &&
+			    ArePkTypesCompatible(from_tbl, to_tbl, from_snap.pk_cols)) {
+				auto from_entry = GraftProllyIndex::FindBranchProllyEntry(from_tbl.GetStorage());
+				auto to_entry = GraftProllyIndex::FindBranchProllyEntry(to_tbl.GetStorage());
+				if (from_entry && to_entry) {
+					if (from_entry.get() == to_entry.get()) {
+						used_prolly_export = true;
+					} else {
+						if (from_cat.is_active_live) {
+							auto wh = from_entry->GetWriteHandle<GraftProllyIndex>();
+							wh->SyncPendingRows(from_tbl, from_cat.scan_context);
+						}
+						if (to_cat.is_active_live) {
+							auto wh = to_entry->GetWriteHandle<GraftProllyIndex>();
+							wh->SyncPendingRows(to_tbl, to_cat.scan_context);
+						}
+						GraftProllyIndex::EffectiveSnapshot from_eff;
+						GraftProllyIndex::EffectiveSnapshot to_eff;
+						bool modes_ok = true;
+						{
+							auto rh = from_entry->GetReadHandle<GraftProllyIndex>();
+							if (rh->GetMode() != ProllyMode::PK ||
+							    rh->GetColumnIds().size() != from_snap.pk_cols.size()) {
+								modes_ok = false;
+							} else {
+								from_eff = rh->GetEffectiveSnapshot();
+							}
+						}
+						if (modes_ok) {
+							auto rh = to_entry->GetReadHandle<GraftProllyIndex>();
+							if (rh->GetMode() != ProllyMode::PK ||
+							    rh->GetColumnIds().size() != to_snap.pk_cols.size()) {
+								modes_ok = false;
+							} else {
+								to_eff = rh->GetEffectiveSnapshot();
+							}
+						}
+						if (modes_ok) {
+							auto prolly_diffs =
+							    ProllyTree::Diff(*from_eff.store, from_eff.root, *to_eff.store, to_eff.root);
+							if (!prolly_diffs.empty()) {
+								vector<row_t> from_rids;
+								vector<row_t> to_rids;
+								for (const auto &item : prolly_diffs) {
+									if (item.kind == ProllyDiffKind::DELETED || item.kind == ProllyDiffKind::MODIFIED) {
+										from_rids.push_back(item.from_row_id);
+									}
+									if (item.kind == ProllyDiffKind::ADDED || item.kind == ProllyDiffKind::MODIFIED) {
+										to_rids.push_back(item.to_row_id);
+									}
+								}
+								auto fetched_from = FetchNativeRowsById(*from_cat.catalog, from_cat.scan_context,
+								                                        from_tbl, from_snap.pk_cols, from_rids);
+								auto fetched_to = FetchNativeRowsById(*to_cat.catalog, to_cat.scan_context, to_tbl,
+								                                      to_snap.pk_cols, to_rids);
+								for (const auto &item : prolly_diffs) {
+									if (item.kind == ProllyDiffKind::DELETED || item.kind == ProllyDiffKind::MODIFIED) {
+										auto fit = fetched_from.find(item.from_row_id);
+										if (fit != fetched_from.end()) {
+											string pk = fit->second.pk_key;
+											if (from_snap.rows.find(pk) == from_snap.rows.end()) {
+												from_snap.row_order.push_back(pk);
+											}
+											from_snap.rows[pk] = std::move(fit->second);
+										}
+									}
+									if (item.kind == ProllyDiffKind::ADDED || item.kind == ProllyDiffKind::MODIFIED) {
+										auto tit = fetched_to.find(item.to_row_id);
+										if (tit != fetched_to.end()) {
+											string pk = tit->second.pk_key;
+											if (to_snap.rows.find(pk) == to_snap.rows.end()) {
+												to_snap.row_order.push_back(pk);
+											}
+											to_snap.rows[pk] = std::move(tit->second);
+										}
+									}
+								}
+							}
+							used_prolly_export = true;
+						}
+					}
+				}
+			}
+
+			if (!used_prolly_export) {
+				from_snap = ScanNativeTableAsRowMap(*from_cat.catalog, from_cat.scan_context, from_tbl, "EXPORT PATCH");
+				to_snap = ScanNativeTableAsRowMap(*to_cat.catalog, to_cat.scan_context, to_tbl, "EXPORT PATCH");
 			}
 
 			unordered_set<string> pk_set(to_snap.pk_cols.begin(), to_snap.pk_cols.end());

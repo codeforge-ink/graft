@@ -192,6 +192,40 @@ void TableIndexList::RemoveIndex(idx_t index_oid) {
 	}
 }
 
+void TableIndexList::ReplaceIndex(unique_ptr<Index> index, idx_t index_oid) {
+	D_ASSERT(index);
+	D_ASSERT(index_oid != DConstants::INVALID_INDEX);
+	shared_ptr<IndexEntry> removed_entry;
+	{
+		annotated_lock_guard lock(index_entries_lock);
+		auto new_entry = make_shared_ptr<IndexEntry>(std::move(index), index_oid);
+		bool new_unbound = new_entry->GetBindState() != IndexBindState::BOUND;
+		for (idx_t i = 0; i < index_entries.size(); i++) {
+			if (index_entries[i]->GetIndexOid() != index_oid) {
+				continue;
+			}
+			if (index_entries[i]->GetBindState() != IndexBindState::BOUND) {
+				unbound_count--;
+			}
+			if (new_unbound) {
+				unbound_count++;
+			}
+			removed_entry = std::move(index_entries[i]);
+			index_entries[i] = std::move(new_entry);
+			break;
+		}
+		if (!removed_entry) {
+			if (new_unbound) {
+				unbound_count++;
+			}
+			index_entries.push_back(std::move(new_entry));
+		}
+	}
+	if (removed_entry) {
+		removed_entry->Retire();
+	}
+}
+
 bool TableIndexList::HasUniqueIndexes() const {
 	annotated_lock_guard lock(index_entries_lock);
 	for (const auto &entry : index_entries) {
@@ -202,12 +236,16 @@ bool TableIndexList::HasUniqueIndexes() const {
 	return false;
 }
 
+static bool SupportsUniqueVerification(const string &index_type) {
+	return index_type == ART::TYPE_NAME || index_type == "PROLLY";
+}
+
 void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> delete_indexes, DataChunk &chunk,
                                          optional_ptr<ConflictManager> manager) const {
 	annotated_lock_guard lock(index_entries_lock);
 	if (!manager) {
 		for (const auto &entry : index_entries) {
-			if (!entry->IsUnique() || entry->GetIndexType() != ART::TYPE_NAME) {
+			if (!entry->IsUnique() || !SupportsUniqueVerification(entry->GetIndexType())) {
 				continue;
 			}
 			auto delete_entry = delete_indexes ? delete_indexes->FindEntry(*entry) : nullptr;
@@ -220,7 +258,7 @@ void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> dele
 	const auto &conflict_info = manager->GetConflictInfo();
 	for (const auto &entry : index_entries) {
 		auto index_info = entry->GetStorageInfo();
-		if (!index_info.is_unique || entry->GetIndexType() != ART::TYPE_NAME ||
+		if (!index_info.is_unique || !SupportsUniqueVerification(entry->GetIndexType()) ||
 		    !conflict_info.ConflictTargetMatches(index_info.is_unique, index_info.column_set)) {
 			continue;
 		}
@@ -239,7 +277,7 @@ void TableIndexList::VerifyUniqueIndexes(optional_ptr<const TableIndexList> dele
 	// Scan the other indexes and throw if there are any conflicts.
 	manager->SetMode(ConflictManagerMode::THROW);
 	for (const auto &entry : index_entries) {
-		if (!entry->IsUnique() || entry->GetIndexType() != ART::TYPE_NAME || manager->IndexMatches(entry)) {
+		if (!entry->IsUnique() || !SupportsUniqueVerification(entry->GetIndexType()) || manager->IndexMatches(entry)) {
 			continue;
 		}
 		auto delete_entry = delete_indexes ? delete_indexes->FindEntry(*entry) : nullptr;

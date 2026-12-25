@@ -1056,6 +1056,9 @@ void RowGroupCollection::RemoveFromIndexes(const QueryContext &context, TableInd
                                            optional_idx active_checkpoint) {
 	// Collect all Indexed columns on the table.
 	auto indexed_column_id_set = indexes.GetIndexedColumns();
+	if (indexed_column_id_set.empty()) {
+		return;
+	}
 
 	// Sorted so that the fetched columns align with the ascending physical order used when
 	// referencing them into result_chunk below.

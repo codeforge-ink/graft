@@ -1,5 +1,6 @@
 #include "duckdb/storage/data_table.hpp"
 
+#include "duckdb/branch/index/prolly_index.hpp"
 #include "duckdb/planner/constraints/bound_not_null_constraint.hpp"
 #include "duckdb/planner/constraints/bound_unique_constraint.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -91,6 +92,15 @@ DataTable::DataTable(AttachedDatabase &db, shared_ptr<TableIOManager> table_io_m
 	row_groups->Verify();
 }
 
+static void MarkProllyIndexesForRebuild(DataTableInfo &info) {
+	for (auto entry : info.GetIndexes().IndexEntries()) {
+		if (entry->GetBindState() == IndexBindState::BOUND && entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+			auto handle = entry->GetWriteHandle<GraftProllyIndex>();
+			handle->MarkNeedsFullRebuild();
+		}
+	}
+}
+
 DataTable::DataTable(ClientContext &context, DataTable &parent, ColumnDefinition &new_column, Expression &default_value)
     : db(parent.db), info(parent.info), version(DataTableVersion::MAIN_TABLE) {
 	// add the column definitions from this DataTable
@@ -111,6 +121,12 @@ DataTable::DataTable(ClientContext &context, DataTable &parent, ColumnDefinition
 
 	// also add this column to client local storage
 	local_storage.AddColumn(parent, *this, new_column, default_executor);
+
+	// Canonical row_hash omits NULL columns, so ADD COLUMN without default is O(1);
+	// non-NULL defaults alter existing row content and require refreshing Prolly row hashes.
+	if (new_column.HasDefaultValue()) {
+		MarkProllyIndexesForRebuild(*info);
+	}
 
 	// this table replaces the previous table, hence the parent is no longer the root DataTable
 	parent.version = DataTableVersion::ALTERED;
@@ -157,6 +173,8 @@ DataTable::DataTable(ClientContext &context, DataTable &parent, idx_t removed_co
 
 	// scan the original table, and fill the new column with the transformed value
 	local_storage.DropColumn(parent, *this, removed_column);
+
+	MarkProllyIndexesForRebuild(*info);
 
 	// this table replaces the previous table, hence the parent is no longer the root DataTable
 	parent.version = DataTableVersion::ALTERED;
@@ -234,6 +252,7 @@ DataTable::DataTable(ClientContext &context, DataTable &parent, idx_t changed_id
 		if (constraint_to_verify) {
 			VerifyNewConstraint(local_storage, *this, *constraint_to_verify);
 		}
+		MarkProllyIndexesForRebuild(*info);
 	} catch (...) {
 		// nothing reached the catalog, so no undo entry will restore the parent
 		parent.version = previous_version;
@@ -1222,6 +1241,22 @@ void DataTable::WriteToLog(DuckTransaction &transaction, WriteAheadLog &log, idx
 void DataTable::CommitAppend(transaction_t commit_id, idx_t row_start, idx_t count) {
 	lock_guard<mutex> lock(append_lock);
 	row_groups->CommitAppend(commit_id, row_start, count);
+	if (count > 0 && HasIndexes()) {
+		vector<shared_ptr<IndexEntry>> multiset_entries;
+		for (auto entry : info->indexes.IndexEntries()) {
+			if (entry->GetBindState() == IndexBindState::BOUND &&
+			    entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+				auto rh = entry->GetReadHandle<GraftProllyIndex>();
+				if (rh->GetMode() == ProllyMode::CONTENT_MULTISET) {
+					multiset_entries.push_back(std::move(entry));
+				}
+			}
+		}
+		for (auto &entry : multiset_entries) {
+			auto wh = entry->GetWriteHandle<GraftProllyIndex>();
+			wh->MarkRowsAppended(NumericCast<row_t>(row_start), count);
+		}
+	}
 }
 
 void DataTable::RevertAppendInternal(idx_t start_row) {
@@ -1542,8 +1577,28 @@ void DataTable::Update(TableUpdateState &state, ClientContext &context, DuckTabl
 		row_ids_slice.Slice(row_ids, sel_global_update, n_global_update);
 		row_ids_slice.Flatten();
 
-		row_groups->Update(transaction, table_entry, FlatVector::GetDataMutable<row_t>(row_ids_slice), column_ids,
-		                   updates_slice);
+		auto *rid_ptr = FlatVector::GetDataMutable<row_t>(row_ids_slice);
+		if (HasIndexes()) {
+			vector<shared_ptr<IndexEntry>> multiset_entries;
+			for (auto entry : info->indexes.IndexEntries()) {
+				if (entry->GetBindState() == IndexBindState::BOUND &&
+				    entry->GetIndexType() == GraftProllyIndex::TYPE_NAME) {
+					auto rh = entry->GetReadHandle<GraftProllyIndex>();
+					if (rh->GetMode() == ProllyMode::CONTENT_MULTISET) {
+						multiset_entries.push_back(std::move(entry));
+					}
+				}
+			}
+			if (!multiset_entries.empty()) {
+				vector<row_t> rids(rid_ptr, rid_ptr + n_global_update);
+				for (auto &entry : multiset_entries) {
+					auto wh = entry->GetWriteHandle<GraftProllyIndex>();
+					wh->RecordMultisetPreUpdate(table_entry, transaction, rids);
+				}
+			}
+		}
+
+		row_groups->Update(transaction, table_entry, rid_ptr, column_ids, updates_slice);
 	}
 }
 
@@ -1700,8 +1755,20 @@ void DataTable::AddIndex(const ColumnList &columns, const vector<LogicalIndex> &
 		physical_ids.push_back(col.Physical().index);
 	}
 
-	// Create an ART around the expressions.
+	// Use GraftProllyIndex when reloading a persisted PROLLY index or creating a PRIMARY KEY on a branched persistent
+	// DB.
 	auto &io_manager = TableIOManager::Get(*this);
+	bool use_prolly = GraftProllyIndex::IsProllyStorageInfo(index_info);
+	if (!use_prolly && type == IndexConstraintType::PRIMARY && db.HasStorageManager() &&
+	    !db.GetStorageManager().InMemory()) {
+		use_prolly = db.GetStorageManager().Cast<SingleFileStorageManager>().IsBranched();
+	}
+	if (use_prolly) {
+		auto prolly = make_uniq<GraftProllyIndex>(index_info.name, type, physical_ids, io_manager, expressions, db,
+		                                          ProllyMode::PK, index_info);
+		AddIndex(std::move(prolly), index_oid);
+		return;
+	}
 	auto art = make_uniq<ART>(index_info.name, type, physical_ids, io_manager, std::move(expressions), db, nullptr,
 	                          index_info);
 	AddIndex(std::move(art), index_oid);

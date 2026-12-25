@@ -108,7 +108,8 @@ set(TEST_API_OBJECTS
     test_graft_perf_optimizations.cpp
     test_graft_concurrency.cpp
     test_graft_tls_and_fs.cpp
-    test_graft_mcp_server.cpp)
+    test_graft_mcp_server.cpp
+    test_prolly_index.cpp)
 
 if(NOT WIN32)
   set(TEST_API_OBJECTS ${TEST_API_OBJECTS} test_read_only.cpp)
