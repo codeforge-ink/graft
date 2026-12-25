@@ -708,6 +708,8 @@ bool ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type, c
 		switch (cmp_type) {
 		case ExpressionType::COMPARE_EQUAL:
 			return !(c < lower || c > upper);
+		case ExpressionType::COMPARE_NOTEQUAL:
+			return !(lower == upper && c == lower);
 		case ExpressionType::COMPARE_LESSTHAN:
 			return lower < c;
 		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
@@ -1985,6 +1987,34 @@ void IcebergManifestCodec::WriteManifestList(const string &path, const vector<Ic
 //===--------------------------------------------------------------------===//
 // IcebergManifestPruner
 //===--------------------------------------------------------------------===//
+bool IcebergManifestPruner::ExprCouldMatchBounds(const Expression &expr, const LogicalType &col_type,
+                                                 const Value &lower, const Value &upper, bool has_bounds,
+                                                 bool has_value_count, int64_t value_count, bool has_null_count,
+                                                 int64_t null_count) {
+	return duckdb::ExprCouldMatchBounds(expr, col_type, lower, upper, has_bounds, has_value_count, value_count,
+	                                    has_null_count, null_count);
+}
+
+bool IcebergManifestPruner::FilterMatchesBounds(const TableFilter &filter, const LogicalType &col_type,
+                                                const Value &lower, const Value &upper, bool has_bounds,
+                                                bool has_value_count, int64_t value_count, bool has_null_count,
+                                                int64_t null_count) {
+	const Expression *expr_ptr = nullptr;
+	unique_ptr<ExpressionFilter> owned_ef;
+	if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
+		auto &ef = filter.Cast<ExpressionFilter>();
+		expr_ptr = ef.expr.get();
+	} else {
+		owned_ef = ExpressionFilter::FromTableFilter(filter, col_type);
+		expr_ptr = owned_ef ? owned_ef->expr.get() : nullptr;
+	}
+	if (!expr_ptr) {
+		return true;
+	}
+	return duckdb::ExprCouldMatchBounds(*expr_ptr, col_type, lower, upper, has_bounds, has_value_count, value_count,
+	                                    has_null_count, null_count);
+}
+
 bool IcebergManifestPruner::FileMatchesFilters(ClientContext &context, const IcebergDataFile &file,
                                                const IcebergSchema &schema, const ColumnList &table_columns,
                                                const vector<column_t> &column_ids,
@@ -2039,20 +2069,7 @@ bool IcebergManifestPruner::FileMatchesFilters(ClientContext &context, const Ice
 			continue;
 		}
 
-		const Expression *expr_ptr = nullptr;
-		unique_ptr<ExpressionFilter> owned_ef;
-		auto &filter = kv.Filter();
-		if (filter.filter_type == TableFilterType::EXPRESSION_FILTER) {
-			auto &ef = filter.Cast<ExpressionFilter>();
-			expr_ptr = ef.expr.get();
-		} else {
-			owned_ef = ExpressionFilter::FromTableFilter(filter, col_def.Type());
-			expr_ptr = owned_ef ? owned_ef->expr.get() : nullptr;
-		}
-		if (!expr_ptr) {
-			continue;
-		}
-		if (!ExprCouldMatchBounds(*expr_ptr, col_def.Type(), lower, upper, has_bounds, has_vc, vc, has_nc, nc)) {
+		if (!FilterMatchesBounds(kv.Filter(), col_def.Type(), lower, upper, has_bounds, has_vc, vc, has_nc, nc)) {
 			return false;
 		}
 	}

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/optional_ptr.hpp"
@@ -53,6 +54,7 @@ public:
 
 	vector<BranchMergeConflict> last_merge_conflicts;
 	IcebergScanStats last_iceberg_scan_stats;
+	ParquetScanStats last_parquet_scan_stats;
 
 	static GraftContextDiagnosticsState &Get(ClientContext &context);
 };

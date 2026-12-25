@@ -122,6 +122,7 @@ SQLStatement:
     - ShowMountedTablesStatement
     - MergeBranchStatement
     - ExportPatchStatement
+    - ExportBranchStatement
     - PushBranchStatement
     - VacuumStatement
     - PragmaAssignOrFunction
@@ -758,6 +759,7 @@ StringList:
     - OptionalParensNameList
     - ParenthesizedNameList
     - BareNameList
+    - ExportBranchPartitionClause
 
 ExternalResourceOptionsPtr:
   type: "unique_ptr<ExternalResourceOptions>"
@@ -1129,6 +1131,9 @@ String:
     - MergeBranchStrategyClause
     - BranchTableFilterClause
     - PushTargetConnClause
+    - ExportBranchFormat
+    - ExportBranchParquetFormat
+    - ExportBranchIcebergFormat
     - TrimDirection
     - TrimBoth
     - TrimLeading

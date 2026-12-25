@@ -834,6 +834,10 @@ public:
 	static arena_ptr<TransformResultValue> FinalizeMergeBranchStrategyClauseTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeBranchTableFilterClauseTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizePushTargetConnClauseTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeExportBranchFormatTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeExportBranchParquetFormatTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeExportBranchIcebergFormatTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeExportBranchPartitionClauseTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeCreateBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeUseBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeDropBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
@@ -847,6 +851,7 @@ public:
 	static arena_ptr<TransformResultValue> FinalizeShowMountedTablesStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeMergeBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeExportPatchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
+	static arena_ptr<TransformResultValue> FinalizeExportBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizePushBranchStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeCallStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
 	static arena_ptr<TransformResultValue> FinalizeCheckpointStatementTrampoline(PEGTransformer &transformer, GeneratedTransformProcess &process);
@@ -1807,6 +1812,8 @@ public:
 	static string TransformMergeBranchStrategyClause(PEGTransformer &transformer, const string &strategy);
 	static string TransformBranchTableFilterClause(PEGTransformer &transformer, const string &table_name);
 	static string TransformPushTargetConnClause(PEGTransformer &transformer, const string &conn_str);
+	static vector<string> TransformExportBranchPartitionClause(PEGTransformer &transformer,
+	                                                                           const vector<string> &partition_cols);
 	static unique_ptr<SQLStatement> TransformCreateBranchStatement(PEGTransformer &transformer,
 	                                                                               const string &branch_name,
 	                                                                               const optional<string> &from_ref);
@@ -1816,9 +1823,9 @@ public:
 	                                                                             const string &branch_name);
 	static unique_ptr<SQLStatement> TransformCommitBranchStatement(PEGTransformer &transformer,
 	                                                                               const optional<string> &message);
-	static unique_ptr<SQLStatement> TransformResetBranchStatement(PEGTransformer &transformer,
-	                                                                              const string &branch_name,
-	                                                                              unique_ptr<ParsedExpression> commit_expr);
+	static unique_ptr<SQLStatement>
+	TransformResetBranchStatement(PEGTransformer &transformer, const string &branch_name,
+	                                                     unique_ptr<ParsedExpression> commit_expr);
 	static unique_ptr<SQLStatement> TransformShowBranchesStatement(PEGTransformer &transformer);
 	static unique_ptr<SQLStatement> TransformShowBranchLogStatement(PEGTransformer &transformer,
 	                                                                                const optional<string> &branch_name);
@@ -1836,6 +1843,9 @@ public:
 	                                                                              const string &from_ref,
 	                                                                              const string &to_ref,
 	                                                                              const optional<string> &table_name);
+	static unique_ptr<SQLStatement> TransformExportBranchStatement(
+	    PEGTransformer &transformer, const string &branch_ref, const string &format, const string &output_path,
+	    const optional<string> &table_name, const optional<vector<string>> &partition_cols);
 	static unique_ptr<SQLStatement> TransformPushBranchStatement(PEGTransformer &transformer,
 	                                                                             const string &branch_ref,
 	                                                                             const optional<string> &conn_str,

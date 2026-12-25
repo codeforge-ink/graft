@@ -1,6 +1,7 @@
 #include "pg_overlay_internal.hpp"
 
 #include "duckdb/branch/branch_types.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/upstream/upstream_client.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_schema_entry.hpp"
@@ -234,6 +235,19 @@ PgOverlayTableConfig PgOverlayHelpers::ParseConfig(const DuckTableEntry &table) 
 		cfg.iceberg_schema_id = SafeParseInt32(schema_id_str, "graft_iceberg_schema_id");
 	}
 	cfg.iceberg_ref = get_tag(PgOverlayTagKeys::ICEBERG_REF);
+	cfg.parquet_path = get_tag(PgOverlayTagKeys::PARQUET_PATH);
+	cfg.parquet_root = get_tag(PgOverlayTagKeys::PARQUET_ROOT);
+	cfg.parquet_hive_partitioning = (get_tag(PgOverlayTagKeys::PARQUET_HIVE_MODE) == "1");
+	auto hive_cols_str = get_tag(PgOverlayTagKeys::PARQUET_HIVE_COLS);
+	if (!hive_cols_str.empty()) {
+		cfg.parquet_hive_columns = StringUtil::Split(hive_cols_str, ',');
+	}
+	auto hive_types_str = get_tag(PgOverlayTagKeys::PARQUET_HIVE_TYPES);
+	if (!hive_types_str.empty()) {
+		cfg.parquet_hive_types = ParquetCatalogClient::DeserializeHiveTypesJson(hive_types_str);
+	}
+	auto union_str = get_tag(PgOverlayTagKeys::PARQUET_UNION_BY_NAME);
+	cfg.parquet_union_by_name = union_str.empty() ? true : (union_str == "1");
 	return cfg;
 }
 

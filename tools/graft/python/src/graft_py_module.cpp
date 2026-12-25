@@ -141,6 +141,12 @@ void AllowMountedIcebergDirectories(DuckDB &db, Connection &con) {
 								db.instance->config.AddAllowedDirectory(local_loc);
 							}
 						}
+						if (!ocfg.parquet_root.empty()) {
+							auto local_loc = IcebergPathUtil::UriToLocalPath(ocfg.parquet_root);
+							if (!local_loc.empty() && local_loc.find("://") == string::npos) {
+								db.instance->config.AddAllowedDirectory(local_loc);
+							}
+						}
 					});
 				});
 			}
@@ -222,7 +228,7 @@ bool IsMutatingSqlKeyword(const string &word) {
 	       word == "PUSH" || word == "RESET" || word == "CREATE_BRANCH" || word == "USE_BRANCH" ||
 	       word == "COMMIT_BRANCH" || word == "DROP_BRANCH" || word == "RESET_BRANCH" || word == "BRANCH_GC" ||
 	       word == "MERGE_BRANCH" || word == "MOUNT_SOURCE" || word == "FREEZE_TABLE" || word == "PUSH_BRANCH" ||
-	       word == "SET_TABLE_KEY";
+	       word == "SET_TABLE_KEY" || word == "EXPORT_BRANCH_PARQUET" || word == "EXPORT_BRANCH_ICEBERG";
 }
 
 bool SqlMayChangeBranchState(const string &sql) {

@@ -73,6 +73,16 @@ struct BranchDryRunPushResult {
 	vector<BranchPushDriftConflict> conflicts;
 };
 
+struct BranchExportResult {
+	string table_name;
+	string format; // "PARQUET" or "ICEBERG"
+	string output_path;
+	idx_t exported_rows = 0;
+	idx_t files_written = 0;
+	string partition_columns;
+	string status; // "EXPORTED"
+};
+
 struct BranchDiffMergeManager {
 	static vector<BranchDiffRow> DiffBranches(ClientContext &context, const string &from_ref, const string &to_ref,
 	                                          const string &table_filter = "");
@@ -92,6 +102,14 @@ struct BranchDiffMergeManager {
 	static vector<BranchDryRunPushResult> DryRunPushBranch(ClientContext &context, const string &branch_ref,
 	                                                       const string &write_conn_override = "",
 	                                                       const string &table_filter = "");
+
+	static vector<BranchExportResult> ExportBranchToParquet(ClientContext &context, const string &branch_ref,
+	                                                        const string &output_path, const string &table_filter = "",
+	                                                        const vector<string> &partition_cols = {});
+
+	static vector<BranchExportResult> ExportBranchToIceberg(ClientContext &context, const string &branch_ref,
+	                                                        const string &output_path, const string &table_filter = "",
+	                                                        const vector<string> &partition_cols = {});
 
 	static void RegisterFunctions(BuiltinFunctions &set);
 };

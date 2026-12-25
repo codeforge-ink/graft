@@ -3,6 +3,7 @@
 #include "duckdb/branch/branch_types.hpp"
 #include "duckdb/branch/iceberg/iceberg_client.hpp"
 #include "duckdb/branch/mysql_wire/mysql_client.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_wire/pg_client.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -68,7 +69,8 @@ const SchemeEntry SUPPORTED_SCHEMES[] = {
     {"mysql", UpstreamEngineType::MYSQL},          {"mysql2", UpstreamEngineType::MYSQL},
     {"mariadb", UpstreamEngineType::MYSQL},        {"tidb", UpstreamEngineType::MYSQL},
     {"iceberg", UpstreamEngineType::ICEBERG},      {"iceberg+rest", UpstreamEngineType::ICEBERG},
-    {"iceberg+http", UpstreamEngineType::ICEBERG}, {"iceberg+https", UpstreamEngineType::ICEBERG}};
+    {"iceberg+http", UpstreamEngineType::ICEBERG}, {"iceberg+https", UpstreamEngineType::ICEBERG},
+    {"parquet", UpstreamEngineType::PARQUET}};
 
 //! Returns the lower-case URI scheme, or "" for libpq key-value strings.
 string ExtractScheme(const string &conn_str) {
@@ -380,6 +382,106 @@ public:
 	}
 };
 
+class ParquetDialect final : public UpstreamDialect {
+public:
+	UpstreamEngineType EngineType() const override {
+		return UpstreamEngineType::PARQUET;
+	}
+	string EngineName() const override {
+		return "Parquet";
+	}
+	string QuoteIdent(const string &ident) const override {
+		return "\"" + StringUtil::Replace(ident, "\"", "\"\"") + "\"";
+	}
+	string QualifyTable(const string &schema, const string &table) const override {
+		if (schema.empty()) {
+			return QuoteIdent(table);
+		}
+		return QuoteIdent(schema) + "." + QuoteIdent(table);
+	}
+	string FormatLiteral(const Value &val) const override {
+		if (val.IsNull()) {
+			return "NULL";
+		}
+		if (val.type().id() == LogicalTypeId::BOOLEAN) {
+			return BooleanValue::Get(val) ? "TRUE" : "FALSE";
+		}
+		if (val.type().id() == LogicalTypeId::FLOAT || val.type().id() == LogicalTypeId::DOUBLE) {
+			double d = val.type().id() == LogicalTypeId::FLOAT ? static_cast<double>(FloatValue::Get(val))
+			                                                   : DoubleValue::Get(val);
+			if (std::isnan(d)) {
+				return "'NaN'::DOUBLE";
+			}
+			if (std::isinf(d)) {
+				return d > 0 ? "'Infinity'::DOUBLE" : "'-Infinity'::DOUBLE";
+			}
+			return val.ToSQLString();
+		}
+		if (val.type().id() == LogicalTypeId::BLOB) {
+			const auto &raw = StringValue::Get(val);
+			return "'\\x" +
+			       OverlayValueCodec::BytesToHexLower(reinterpret_cast<const uint8_t *>(raw.data()), raw.size()) +
+			       "'::BLOB";
+		}
+		return val.ToSQLString();
+	}
+	string DuckTypeToSqlType(const LogicalType &type) const override {
+		return type.ToString();
+	}
+	Value ParseWireValue(const string &raw, const LogicalType &target_type,
+	                     optional_ptr<const UpstreamColumnDesc> col_desc) const override {
+		(void)col_desc;
+		return OverlayValueCodec::ParseCanonicalTextValue(raw, target_type);
+	}
+	string BuildAddColumnDdl(const string &schema, const string &table, const ColumnDefinition &col,
+	                         bool if_not_exists) const override {
+		return StringUtil::Format("ALTER TABLE %s ADD COLUMN %s%s %s%s", QualifyTable(schema, table),
+		                          if_not_exists ? "IF NOT EXISTS " : "", QuoteIdent(col.Name().GetIdentifierName()),
+		                          DuckTypeToSqlType(col.Type()), FormatColumnDefault(col));
+	}
+	bool CanPushFilterOp(const LogicalType &col_type, const string &native_type,
+	                     ExpressionType expr_type) const override {
+		(void)native_type;
+		(void)expr_type;
+		switch (col_type.id()) {
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::HUGEINT:
+		case LogicalTypeId::UTINYINT:
+		case LogicalTypeId::USMALLINT:
+		case LogicalTypeId::UINTEGER:
+		case LogicalTypeId::UBIGINT:
+		case LogicalTypeId::UHUGEINT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::DECIMAL:
+		case LogicalTypeId::DATE:
+		case LogicalTypeId::TIME:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_SEC:
+		case LogicalTypeId::TIMESTAMP_MS:
+		case LogicalTypeId::TIMESTAMP_NS:
+		case LogicalTypeId::TIMESTAMP_TZ:
+		case LogicalTypeId::VARCHAR:
+		case LogicalTypeId::UUID:
+			return true;
+		default:
+			return false;
+		}
+	}
+	string BeginTransactionSql() const override {
+		return "-- Parquet read-only overlay";
+	}
+	bool SupportsTransactionalDdl() const override {
+		return false;
+	}
+	string SelectForUpdateSuffix() const override {
+		return "";
+	}
+};
+
 } // namespace
 
 //===--------------------------------------------------------------------===//
@@ -393,6 +495,8 @@ string UpstreamEngineTypeToString(UpstreamEngineType type) {
 		return "mysql";
 	case UpstreamEngineType::ICEBERG:
 		return "iceberg";
+	case UpstreamEngineType::PARQUET:
+		return "parquet";
 	default:
 		throw InternalException("Unsupported upstream engine type %d", static_cast<int32_t>(type));
 	}
@@ -424,7 +528,7 @@ void UpstreamFactory::ValidateUriScheme(const string &conn_str) {
 	}
 	throw NotImplementedException(
 	    "Database engine scheme \"%s://\" is not yet supported in Graft (supported: postgres://, postgresql://, "
-	    "mysql://, mariadb://, tidb://, iceberg://, iceberg+rest://, iceberg+http://, iceberg+https://)",
+	    "mysql://, mariadb://, tidb://, iceberg://, iceberg+rest://, iceberg+http://, iceberg+https://, parquet://)",
 	    scheme);
 }
 
@@ -450,6 +554,14 @@ UpstreamConnectionParams UpstreamConnectionParams::Parse(const string &conn_str)
 			params.database = ice.is_rest ? (ice.warehouse.empty() ? "iceberg" : ice.warehouse)
 			                              : IcebergPathUtil::BaseName(ice.local_path);
 			params.schema = ice.schema;
+			return params;
+		}
+		if (params.engine == UpstreamEngineType::PARQUET) {
+			auto pq = ParquetUri::Parse(trimmed);
+			params.host = pq.resolved_path;
+			params.port = 0;
+			params.database = IcebergPathUtil::BaseName(pq.root_dir);
+			params.schema = pq.schema.empty() ? "default" : pq.schema;
 			return params;
 		}
 		if (params.engine == UpstreamEngineType::MYSQL) {
@@ -578,6 +690,12 @@ string UpstreamConnectionParams::ToRedactedString() const {
 		}
 		return "iceberg://" + host;
 	}
+	if (engine == UpstreamEngineType::PARQUET) {
+		if (!raw_uri.empty()) {
+			return ParquetUri::Parse(raw_uri).ToRedactedString();
+		}
+		return "parquet://" + host;
+	}
 	if (engine == UpstreamEngineType::MYSQL) {
 		string target_db = database.empty() ? schema : database;
 		string out = StringUtil::Format("mysql://%s@%s:%u/%s", user, host, port, target_db);
@@ -684,6 +802,7 @@ string UpstreamDialect::FormatColumnDefault(const ColumnDefinition &col) const {
 const UpstreamDialect &UpstreamFactory::GetDialect(UpstreamEngineType engine) {
 	static const PgDialect pg_dialect;
 	static const IcebergDialect iceberg_dialect;
+	static const ParquetDialect parquet_dialect;
 	switch (engine) {
 	case UpstreamEngineType::POSTGRES:
 		return pg_dialect;
@@ -691,6 +810,8 @@ const UpstreamDialect &UpstreamFactory::GetDialect(UpstreamEngineType engine) {
 		return GetMysqlUpstreamDialect();
 	case UpstreamEngineType::ICEBERG:
 		return iceberg_dialect;
+	case UpstreamEngineType::PARQUET:
+		return parquet_dialect;
 	default:
 		throw InternalException("Unsupported upstream engine type %d", static_cast<int32_t>(engine));
 	}

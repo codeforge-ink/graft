@@ -18,6 +18,9 @@ add_library_unity(
   iceberg/iceberg_catalog_client.cpp
   iceberg/iceberg_scan_engine.cpp
   iceberg/iceberg_commit_writer.cpp
+  parquet/parquet_uri.cpp
+  parquet/parquet_catalog.cpp
+  parquet/parquet_scan_engine.cpp
   pg_overlay/pg_overlay_helpers.cpp
   pg_overlay/pg_overlay_scan.cpp
   pg_overlay/pg_overlay_manager.cpp

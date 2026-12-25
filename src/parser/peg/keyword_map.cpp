@@ -207,6 +207,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("hold");
 	unreserved_keyword_map.insert("hour");
 	unreserved_keyword_map.insert("hours");
+	unreserved_keyword_map.insert("iceberg");
 	unreserved_keyword_map.insert("identity");
 	unreserved_keyword_map.insert("if");
 	unreserved_keyword_map.insert("ignore");
@@ -293,6 +294,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	unreserved_keyword_map.insert("owned");
 	unreserved_keyword_map.insert("owner");
 	unreserved_keyword_map.insert("parallel");
+	unreserved_keyword_map.insert("parquet");
 	unreserved_keyword_map.insert("parser");
 	unreserved_keyword_map.insert("partial");
 	unreserved_keyword_map.insert("partition");
@@ -693,6 +695,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("handler");
 	bare_label_keyword_map.insert("header");
 	bare_label_keyword_map.insert("hold");
+	bare_label_keyword_map.insert("iceberg");
 	bare_label_keyword_map.insert("identity");
 	bare_label_keyword_map.insert("if");
 	bare_label_keyword_map.insert("immediate");
@@ -779,6 +782,7 @@ DefaultKeywordMaps DuckDBKeywordHelper::InitializeKeywordMaps() {
 	bare_label_keyword_map.insert("owned");
 	bare_label_keyword_map.insert("owner");
 	bare_label_keyword_map.insert("parallel");
+	bare_label_keyword_map.insert("parquet");
 	bare_label_keyword_map.insert("parser");
 	bare_label_keyword_map.insert("partial");
 	bare_label_keyword_map.insert("partition");

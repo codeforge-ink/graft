@@ -1,11 +1,14 @@
 #include "iceberg_internal.hpp"
 
 #include "duckdb.hpp"
+#include "duckdb/branch/parquet/parquet_overlay.hpp"
 #include "duckdb/branch/pg_overlay/pg_overlay.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/file_open_flags.hpp"
+#include "duckdb/common/hive_partitioning.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector/vector_iterator.hpp"
 #include "yyjson.hpp"
 
 #include <algorithm>
@@ -1026,6 +1029,340 @@ IcebergLoadedTable IcebergCatalogClient::CreateLocalTable(const string &table_di
 	loaded.metadata_location = meta_local;
 	loaded.metadata = std::move(meta);
 	return loaded;
+}
+
+IcebergCatalogClient::SqlCreateResult IcebergCatalogClient::CreateLocalTableFromSql(
+    Connection &conn, const string &table_dir_in, const string &source_select_sql, const IcebergSchema &schema,
+    const IcebergPartitionSpec &partition_spec, int32_t format_version, optional_ptr<ClientContext> context) {
+	string table_dir = IcebergPathUtil::UriToLocalPath(table_dir_in);
+	string data_dir = IcebergPathUtil::JoinPath(table_dir, "data");
+	string meta_dir = IcebergPathUtil::JoinPath(table_dir, "metadata");
+	unique_ptr<FileSystem> fallback_local;
+	FileSystem &fs = detail::GetIcebergFs(context, fallback_local);
+	if (fs.DirectoryExists(meta_dir)) {
+		throw InvalidInputException(
+		    "Target Iceberg directory \"%s\" already contains an Iceberg table; choose a new directory or use PUSH "
+		    "BRANCH for existing Iceberg tables",
+		    table_dir);
+	}
+	if (!detail::IsRemoteIcebergUri(table_dir)) {
+		fs.CreateDirectoriesRecursive(data_dir);
+		fs.CreateDirectoriesRecursive(meta_dir);
+	}
+
+	int64_t now_ms = detail::CurrentEpochMillis();
+	IcebergTableMetadata meta;
+	meta.format_version = format_version;
+	meta.table_uuid = detail::GenerateUuidString();
+	meta.location = IcebergPathUtil::LocalPathToFileUri(table_dir);
+	meta.last_sequence_number = 0;
+	meta.last_updated_ms = now_ms;
+	meta.last_column_id = schema.MaxFieldId();
+	meta.current_schema_id = schema.schema_id;
+	meta.schemas.push_back(schema);
+	meta.default_spec_id = partition_spec.spec_id;
+	meta.partition_specs.push_back(partition_spec);
+	for (auto &pf : partition_spec.fields) {
+		meta.last_partition_id = MaxValue<int32_t>(meta.last_partition_id, pf.field_id);
+	}
+
+	vector<string> part_col_names;
+	unordered_map<string, const IcebergField *> part_source_fields;
+	for (auto &pf : partition_spec.fields) {
+		if (StringUtil::CIEquals(pf.transform, "identity")) {
+			auto src = schema.FindFieldById(pf.source_id);
+			if (!src) {
+				throw InvalidInputException("Iceberg partition field \"%s\" references unknown source field id %d",
+				                            pf.name, pf.source_id);
+			}
+			part_col_names.push_back(src->name);
+			part_source_fields[StringUtil::Lower(pf.name)] = src.get();
+		} else if (!StringUtil::CIEquals(pf.transform, "void")) {
+			throw NotImplementedException("EXPORT BRANCH TO ICEBERG only supports identity partition transforms");
+		}
+	}
+
+	string field_ids_sql = schema.BuildParquetFieldIdsSql();
+	string single_data_local;
+	if (part_col_names.empty()) {
+		single_data_local = IcebergPathUtil::JoinPath(data_dir, detail::GenerateUuidString() + "-data.parquet");
+		string copy_sql = StringUtil::Format("COPY (%s) TO %s (FORMAT PARQUET, FIELD_IDS %s);", source_select_sql,
+		                                     detail::SqlEscapeString(single_data_local), field_ids_sql);
+		auto copy_res = conn.Query(copy_sql);
+		if (copy_res->HasError()) {
+			throw IOException("Failed to export Iceberg Parquet data file \"%s\": %s", single_data_local,
+			                  copy_res->GetError());
+		}
+	} else {
+		vector<string> quoted_pcols;
+		quoted_pcols.reserve(part_col_names.size());
+		for (auto &pc : part_col_names) {
+			quoted_pcols.push_back(detail::SqlQuoteIdent(pc));
+		}
+		string copy_sql = StringUtil::Format(
+		    "COPY (%s) TO %s (FORMAT PARQUET, PARTITION_BY (%s), WRITE_PARTITION_COLUMNS true, FIELD_IDS %s, "
+		    "FILENAME_PATTERN 'part_{uuid}', OVERWRITE_OR_IGNORE true);",
+		    source_select_sql, detail::SqlEscapeString(data_dir), StringUtil::Join(quoted_pcols, ", "), field_ids_sql);
+		auto copy_res = conn.Query(copy_sql);
+		if (copy_res->HasError()) {
+			throw IOException("Failed to export partitioned Iceberg Parquet files to \"%s\": %s", data_dir,
+			                  copy_res->GetError());
+		}
+	}
+
+	// Collect written Parquet files and harvest per-file manifest statistics from Parquet footers.
+	auto written_files = ParquetCatalogClient::DiscoverFiles(data_dir, data_dir, context);
+	unordered_map<string, const IcebergField *> lower_field_map;
+	for (auto &f : schema.fields) {
+		lower_field_map[StringUtil::Lower(f.name)] = &f;
+	}
+
+	int64_t snap_id = detail::GeneratePositiveSnapshotId();
+	int64_t seq = 1;
+	vector<IcebergManifestEntry> entries;
+	idx_t total_rows = 0;
+
+	for (auto &wf : written_files) {
+		auto fmeta_res =
+		    conn.Query("SELECT num_rows FROM parquet_file_metadata(" + detail::SqlEscapeString(wf.path) + ");");
+		if (fmeta_res->HasError()) {
+			throw IOException("Failed to inspect exported Iceberg Parquet file \"%s\": %s", wf.path,
+			                  fmeta_res->GetError());
+		}
+		int64_t file_rows = 0;
+		for (auto &chunk : fmeta_res->Collection().Chunks()) {
+			if (chunk.size() > 0) {
+				auto vals = chunk.data[0].Values<int64_t>();
+				if (vals[0].IsValid()) {
+					file_rows = vals[0].GetValue();
+				}
+			}
+		}
+		if (file_rows == 0) {
+			// Remove empty Parquet file so 0-row tables produce a clean empty Iceberg snapshot state.
+			fs.TryRemoveFile(wf.path);
+			continue;
+		}
+
+		IcebergDataFile df;
+		df.content = IcebergDataFileContent::DATA;
+		df.file_path = IcebergPathUtil::LocalPathToFileUri(wf.path);
+		df.file_format = "PARQUET";
+		df.record_count = file_rows;
+		if (wf.file_size >= 0) {
+			df.file_size_in_bytes = wf.file_size;
+		} else {
+			auto handle = fs.OpenFile(wf.path, FileOpenFlags::FILE_FLAGS_READ);
+			df.file_size_in_bytes = fs.GetFileSize(*handle);
+		}
+		for (auto &f : schema.fields) {
+			df.value_counts[f.id] = 0;
+			df.null_value_counts[f.id] = 0;
+		}
+
+		// Populate partition values from Hive directory segments written under data_dir.
+		if (!partition_spec.fields.empty()) {
+			unordered_map<string, string> seg_map;
+			for (auto &seg : wf.hive_segments) {
+				seg_map[StringUtil::Lower(seg.first)] = seg.second;
+			}
+			for (auto &pf : partition_spec.fields) {
+				if (!StringUtil::CIEquals(pf.transform, "identity")) {
+					continue;
+				}
+				auto src = schema.FindFieldById(pf.source_id);
+				if (!src) {
+					continue;
+				}
+				auto sit = seg_map.find(StringUtil::Lower(src->name));
+				if (sit != seg_map.end() && conn.context) {
+					df.partition_values[pf.name] =
+					    HivePartitioning::GetValue(*conn.context, src->name, sit->second, src->duck_type);
+				} else {
+					df.partition_values[pf.name] = Value(src->duck_type);
+				}
+			}
+		}
+
+		// Harvest per-column value_counts, null_value_counts, lower_bounds, upper_bounds across row groups.
+		auto pmeta_res = conn.Query(
+		    "SELECT path_in_schema, num_values, stats_null_count, stats_min_value, stats_max_value, min_is_exact, "
+		    "max_is_exact FROM parquet_metadata(" +
+		    detail::SqlEscapeString(wf.path) + ");");
+		if (pmeta_res->HasError()) {
+			throw IOException("Failed to read parquet_metadata for \"%s\": %s", wf.path, pmeta_res->GetError());
+		}
+
+		struct AggFieldStats {
+			int64_t value_count = 0;
+			int64_t null_count = 0;
+			bool bounds_valid = true;
+			bool has_min = false;
+			bool has_max = false;
+			Value min_val;
+			Value max_val;
+		};
+		unordered_map<int32_t, AggFieldStats> agg_stats;
+
+		for (auto &chunk : pmeta_res->Collection().Chunks()) {
+			auto paths = chunk.data[0].Values<string_t>();
+			auto nvals = chunk.data[1].Values<int64_t>();
+			auto nnulls = chunk.data[2].Values<int64_t>();
+			auto mins = chunk.data[3].Values<string_t>();
+			auto maxs = chunk.data[4].Values<string_t>();
+			auto min_ex = chunk.data[5].Values<bool>();
+			auto max_ex = chunk.data[6].Values<bool>();
+
+			for (idx_t r = 0; r < chunk.size(); r++) {
+				if (!paths[r].IsValid()) {
+					continue;
+				}
+				string col_path = paths[r].GetValue().GetString();
+				if (col_path.find(", ") != string::npos) {
+					continue;
+				}
+				auto fit = lower_field_map.find(StringUtil::Lower(col_path));
+				if (fit == lower_field_map.end()) {
+					continue;
+				}
+				const auto &field = *fit->second;
+				auto &as = agg_stats[field.id];
+				int64_t nv = nvals[r].IsValid() ? nvals[r].GetValue() : 0;
+				int64_t nn = nnulls[r].IsValid() ? nnulls[r].GetValue() : 0;
+				as.value_count += nv;
+				as.null_count += nn;
+
+				if (!as.bounds_valid || field.duck_type.id() == LogicalTypeId::STRUCT ||
+				    field.duck_type.id() == LogicalTypeId::LIST || field.duck_type.id() == LogicalTypeId::MAP) {
+					as.bounds_valid = false;
+					continue;
+				}
+				if (nv > 0 && nn == nv) {
+					continue; // All-null row group does not affect non-null min/max bounds.
+				}
+				bool is_var_len =
+				    (field.duck_type.id() == LogicalTypeId::VARCHAR || field.duck_type.id() == LogicalTypeId::BLOB);
+				if (!mins[r].IsValid() || !maxs[r].IsValid() ||
+				    (is_var_len && ((min_ex[r].IsValid() && !min_ex[r].GetValue()) ||
+				                    (max_ex[r].IsValid() && !max_ex[r].GetValue())))) {
+					as.bounds_valid = false;
+					continue;
+				}
+
+				string min_s = mins[r].GetValue().GetString();
+				string max_s = maxs[r].GetValue().GetString();
+				try {
+					Value lo = (field.duck_type.id() == LogicalTypeId::VARCHAR)
+					               ? Value(min_s)
+					               : Value(min_s).DefaultCastAs(field.duck_type);
+					Value hi = (field.duck_type.id() == LogicalTypeId::VARCHAR)
+					               ? Value(max_s)
+					               : Value(max_s).DefaultCastAs(field.duck_type);
+					bool nan_val = (field.duck_type.id() == LogicalTypeId::FLOAT &&
+					                (std::isnan(FloatValue::Get(lo)) || std::isnan(FloatValue::Get(hi)))) ||
+					               (field.duck_type.id() == LogicalTypeId::DOUBLE &&
+					                (std::isnan(DoubleValue::Get(lo)) || std::isnan(DoubleValue::Get(hi))));
+					if (nan_val) {
+						as.bounds_valid = false;
+						continue;
+					}
+					if (!as.has_min || lo < as.min_val) {
+						as.min_val = std::move(lo);
+						as.has_min = true;
+					}
+					if (!as.has_max || hi > as.max_val) {
+						as.max_val = std::move(hi);
+						as.has_max = true;
+					}
+				} catch (Exception &) {
+					as.bounds_valid = false;
+				}
+			}
+		}
+
+		for (auto &f : schema.fields) {
+			auto ait = agg_stats.find(f.id);
+			if (ait == agg_stats.end()) {
+				continue;
+			}
+			const auto &as = ait->second;
+			df.value_counts[f.id] = as.value_count;
+			df.null_value_counts[f.id] = as.null_count;
+			if (as.bounds_valid && as.has_min && as.has_max) {
+				string lo_enc = IcebergBoundsCodec::EncodeValue(as.min_val, f.duck_type);
+				string hi_enc = IcebergBoundsCodec::EncodeValue(as.max_val, f.duck_type);
+				if (!lo_enc.empty() || f.duck_type.id() == LogicalTypeId::VARCHAR ||
+				    f.duck_type.id() == LogicalTypeId::BLOB) {
+					df.lower_bounds[f.id] = std::move(lo_enc);
+				}
+				if (!hi_enc.empty() || f.duck_type.id() == LogicalTypeId::VARCHAR ||
+				    f.duck_type.id() == LogicalTypeId::BLOB) {
+					df.upper_bounds[f.id] = std::move(hi_enc);
+				}
+			}
+		}
+
+		IcebergManifestEntry me;
+		me.status = IcebergManifestStatus::ADDED;
+		me.snapshot_id = snap_id;
+		me.sequence_number = seq;
+		me.file_sequence_number = seq;
+		me.data_file = std::move(df);
+		entries.push_back(std::move(me));
+		total_rows += static_cast<idx_t>(file_rows);
+	}
+
+	if (!entries.empty()) {
+		meta.last_sequence_number = seq;
+		string manifest_local = IcebergPathUtil::JoinPath(meta_dir, detail::GenerateUuidString() + "-m0.avro");
+		int64_t mlen = IcebergManifestCodec::WriteManifestFile(
+		    manifest_local, meta, schema, snap_id, IcebergManifestContent::DATA, entries, "deflate", context);
+
+		IcebergManifestListEntry mle;
+		mle.manifest_path = IcebergPathUtil::LocalPathToFileUri(manifest_local);
+		mle.manifest_length = mlen;
+		mle.partition_spec_id = partition_spec.spec_id;
+		mle.content = IcebergManifestContent::DATA;
+		mle.sequence_number = seq;
+		mle.min_sequence_number = seq;
+		mle.added_snapshot_id = snap_id;
+		mle.added_files_count = static_cast<int32_t>(entries.size());
+		mle.added_rows_count = static_cast<int64_t>(total_rows);
+
+		string ml_local = IcebergPathUtil::JoinPath(
+		    meta_dir, StringUtil::Format("snap-%lld-1-%s.avro", snap_id, detail::GenerateUuidString()));
+		IcebergManifestCodec::WriteManifestList(ml_local, {mle}, snap_id, -1, seq, "deflate", context);
+
+		IcebergSnapshot snap;
+		snap.snapshot_id = snap_id;
+		snap.parent_snapshot_id = -1;
+		snap.sequence_number = seq;
+		snap.timestamp_ms = now_ms;
+		snap.manifest_list = IcebergPathUtil::LocalPathToFileUri(ml_local);
+		snap.schema_id = schema.schema_id;
+		snap.summary["operation"] = "append";
+		snap.summary["added-data-files"] = to_string(entries.size());
+		snap.summary["added-records"] = to_string(total_rows);
+
+		meta.current_snapshot_id = snap_id;
+		meta.snapshots.push_back(snap);
+		meta.snapshot_log.push_back({now_ms, snap_id});
+		meta.refs["main"] = {snap_id, "branch", -1, -1, -1};
+	}
+
+	string meta_local = IcebergPathUtil::JoinPath(meta_dir, "v1.metadata.json");
+	detail::WriteLocalTextFileAtomic(meta_local, IcebergMetadataCodec::WriteMetadataJson(meta, true), context);
+	detail::WriteLocalTextFileAtomic(IcebergPathUtil::JoinPath(meta_dir, "version-hint.text"), "1", context);
+
+	SqlCreateResult out;
+	out.loaded.namespace_name = "default";
+	out.loaded.table_name = IcebergPathUtil::BaseName(table_dir);
+	out.loaded.table_location = meta.location;
+	out.loaded.metadata_location = meta_local;
+	out.loaded.metadata = std::move(meta);
+	out.exported_rows = total_rows;
+	out.files_written = entries.size();
+	return out;
 }
 
 } // namespace duckdb
